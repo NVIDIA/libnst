@@ -1,0 +1,18 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+# Invoked by CPack (CPACK_INSTALL_SCRIPTS) before it stages install files.
+# The same variable is written into CPackSourceConfig.cmake, so this script runs for source
+# packaging too — no-op there to avoid recursion when we invoke nst_package_source below.
+if(CPACK_TOPLEVEL_TAG MATCHES "-Source$")
+    return()
+endif()
+
+# Ensures `cmake --build ... --target package` also produces the minimal source TGZ.
+execute_process(
+    COMMAND "@CMAKE_COMMAND@" --build "@CMAKE_BINARY_DIR@" --target nst_package_source
+    RESULT_VARIABLE _nst_src_pkg_rc
+)
+if(NOT _nst_src_pkg_rc EQUAL 0)
+    message(FATAL_ERROR "nst_package_source failed (exit ${_nst_src_pkg_rc})")
+endif()

@@ -1,0 +1,14 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+prefix=@CMAKE_INSTALL_PREFIX@
+exec_prefix=${prefix}
+libdir=@NST_PKG_CONFIG_LIBDIR@
+includedir=@NST_PKG_CONFIG_INCLUDEDIR@
+
+Name: libnst_gateway
+Description: Embeddable NST UDP/TCP input gateway with @NST_GATEWAY_OUTPUTS@ output
+Version: @PROJECT_VERSION@
+Libs: -L${libdir} -lnst_gateway
+Libs.private: @NST_GATEWAY_PKG_CONFIG_PRIVATE_LIBS@
+Cflags: -I${includedir}@NST_STATISTICS_CFLAGS@@NST_QUIC_CFLAGS@

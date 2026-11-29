@@ -1,0 +1,51 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+if(NOT IS_DIRECTORY "${SOURCE_DIR}" OR NOT IS_DIRECTORY "${STAGING_DIR}")
+    message(FATAL_ERROR "SOURCE_DIR and STAGING_DIR must point at existing directories")
+endif()
+
+function(nst_list_flatbuffers_artifacts root out)
+    file(GLOB_RECURSE _headers LIST_DIRECTORIES false RELATIVE "${root}"
+        "${root}/api/generated/*")
+    file(GLOB _binaries LIST_DIRECTORIES false RELATIVE "${root}"
+        "${root}/schema_db/*.bin")
+    set(${out} ${_headers} ${_binaries} PARENT_SCOPE)
+endfunction()
+
+nst_list_flatbuffers_artifacts("${STAGING_DIR}" _staged)
+if(NOT _staged)
+    message(FATAL_ERROR "No FlatBuffers artifacts were staged in ${STAGING_DIR}")
+endif()
+nst_list_flatbuffers_artifacts("${SOURCE_DIR}" _obsolete)
+list(REMOVE_ITEM _obsolete ${_staged})
+
+set(_fix "Run bazel run //libnst:generate_flatbuffers and commit the results.")
+foreach(_path IN LISTS _staged)
+    set(_generated "${STAGING_DIR}/${_path}")
+    set(_committed "${SOURCE_DIR}/${_path}")
+    if(UPDATE)
+        get_filename_component(_parent "${_committed}" DIRECTORY)
+        file(MAKE_DIRECTORY "${_parent}")
+        file(COPY_FILE "${_generated}" "${_committed}" ONLY_IF_DIFFERENT)
+    else()
+        if(NOT EXISTS "${_committed}")
+            message(FATAL_ERROR "Missing FlatBuffers artifact ${_path}. ${_fix}")
+        endif()
+        file(SHA256 "${_generated}" _generated_hash)
+        file(SHA256 "${_committed}" _committed_hash)
+        if(NOT _generated_hash STREQUAL _committed_hash)
+            message(FATAL_ERROR "Stale FlatBuffers artifact ${_path}. ${_fix}")
+        endif()
+    endif()
+endforeach()
+
+if(_obsolete)
+    if(NOT UPDATE)
+        list(JOIN _obsolete ", " _paths)
+        message(FATAL_ERROR "Obsolete FlatBuffers artifacts: ${_paths}. ${_fix}")
+    endif()
+    foreach(_path IN LISTS _obsolete)
+        file(REMOVE "${SOURCE_DIR}/${_path}")
+    endforeach()
+endif()

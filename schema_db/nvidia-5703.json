@@ -1,0 +1,125 @@
+{
+  "FormatVersion": 1,
+  "IanaId": 5703,
+  "Owner": "NVIDIA BMC/HMC telemetry (DGXOPENBMC-30636). PROVISIONAL: HMC schema id and HMC_0 child counts are placeholders until confirmed against platform data.",
+  "Revision": "2026.11.03-hierarchical-1",
+  "SensorSpecs": [
+    {
+      "Id": 1,
+      "Unit": "pldm.DegreesC",
+      "Type": "float32",
+      "Description": "Temperature, degrees Celsius",
+      "Metadata": [
+        { "Key": "category", "Value": "temperature" }
+      ]
+    },
+    {
+      "Id": 2,
+      "Unit": "pldm.Watts",
+      "Type": "float32",
+      "Description": "Power draw, watts",
+      "Metadata": [
+        { "Key": "category", "Value": "power" }
+      ]
+    },
+    {
+      "Id": 3,
+      "Unit": "pldm.Joules",
+      "Type": "float32",
+      "Description": "Cumulative energy, joules (float32 for the POC only; product: float64)",
+      "Metadata": [
+        { "Key": "category", "Value": "energy" },
+        { "Key": "monotonic", "Value": "true" }
+      ]
+    }
+  ],
+  "DeviceSchemas": [
+    {
+      "Id": 393473,
+      "Name": "HMC",
+      "Version": "1",
+      "Type": "HMC",
+      "Manufacturer": "NVIDIA",
+      "Description": "PROVISIONAL schema id 0x0060101 = class 0x06 (HMC) . family 0x01 . contract revision 0x01. Telemetry producer; components are child devices.",
+      "ChildDevices": [
+        { "Id": "GPU", "SchemaId": 65793 },
+        { "Id": "GPU_SMA", "SchemaId": 327937 },
+        { "Id": "HPM_SMA", "SchemaId": 328449 }
+      ],
+      "Sensors": [
+        {
+          "IdOffset": 0,
+          "SensorSpec": 2,
+          "PeriodMs": 150,
+          "Name": "total_gpu_power",
+          "Description": "Derived: sum of all GPU module power readings"
+        }
+      ]
+    },
+    {
+      "Id": 65793,
+      "Name": "GPU",
+      "Version": "1",
+      "Type": "GPU",
+      "Manufacturer": "NVIDIA",
+      "Description": "PROVISIONAL schema id 0x0010101 = class 0x01 (GPU) . family 0x01 . contract revision 0x01.",
+      "Sensors": [
+        { "IdOffset": 0, "SensorSpec": 1, "PeriodMs": 150, "Name": "temp", "Description": "GPU core temperature" },
+        { "IdOffset": 1, "SensorSpec": 1, "PeriodMs": 150, "Name": "tlimit_temp", "Description": "GPU thermal-limit headroom temperature" },
+        { "IdOffset": 2, "SensorSpec": 2, "PeriodMs": 150, "Name": "power", "Description": "GPU module power" },
+        { "IdOffset": 3, "SensorSpec": 2, "PeriodMs": 150, "Name": "dram_power", "Description": "GPU DRAM power" },
+        { "IdOffset": 4, "SensorSpec": 3, "PeriodMs": 150, "Name": "energy", "Description": "GPU cumulative energy" }
+      ]
+    },
+    {
+      "Id": 327937,
+      "Name": "GPU_SMA",
+      "Version": "1",
+      "Type": "GPU_SMA",
+      "Manufacturer": "NVIDIA",
+      "Description": "PROVISIONAL schema id 0x0050101 = class 0x05 (satellite management agent) . family 0x01 (GPU SMA) . contract revision 0x01.",
+      "Sensors": [
+        { "IdOffset": 0, "SensorSpec": 1, "PeriodMs": 150, "Name": "sma_temp", "Description": "SMA board temperature" },
+        { "IdOffset": 1, "SensorSpec": 1, "PeriodMs": 150, "Name": "hscc_temp", "Description": "Hot-swap controller (HSCC) temperature" },
+        { "IdOffset": 2, "SensorSpec": 1, "PeriodMs": 150, "Name": "hsc_temp", "Description": "Hot-swap controller (HSC) temperature" },
+        { "IdOffset": 3, "SensorSpec": 2, "PeriodMs": 150, "Name": "hsc_power", "Description": "Hot-swap controller (HSC) power" },
+        { "IdOffset": 4, "SensorSpec": 2, "PeriodMs": 150, "Name": "hscc_power", "Description": "Hot-swap controller (HSCC) power" }
+      ]
+    },
+    {
+      "Id": 328449,
+      "Name": "HPM_SMA",
+      "Version": "1",
+      "Type": "HPM_SMA",
+      "Manufacturer": "NVIDIA",
+      "Description": "PROVISIONAL schema id 0x0050301 = class 0x05 (satellite management agent) . family 0x03 (host processor module SMA) . contract revision 0x01.",
+      "Sensors": [
+        { "IdOffset": 0, "SensorSpec": 1, "PeriodMs": 150, "Name": "sma_temp", "Description": "SMA board temperature" },
+        { "IdOffset": 1, "SensorSpec": 1, "PeriodMs": 150, "Name": "external_sma_temp", "Description": "External SMA temperature" },
+        { "IdOffset": 2, "SensorSpec": 1, "PeriodMs": 150, "Name": "gpu_vr_temp", "Description": "GPU voltage-regulator temperature" },
+        { "IdOffset": 3, "SensorSpec": 1, "PeriodMs": 150, "Name": "busbar_temp", "Description": "Bus bar temperature (not streamed by instances without a bus bar)" },
+        { "IdOffset": 4, "SensorSpec": 1, "PeriodMs": 150, "Name": "cpu_die_temp", "Description": "CPU die temperature" },
+        { "IdOffset": 5, "SensorSpec": 1, "PeriodMs": 150, "Name": "cpu_soc_temp", "Description": "CPU SoC temperature" }
+      ]
+    }
+  ],
+  "Instances": [
+    {
+      "Id": "HMC_0",
+      "SchemaId": 393473,
+      "SensorIdBase": 0,
+      "ChildInstances": [
+        { "InstanceId": "GPU_0", "ComponentId": "GPU", "SensorIdBase": 1000 },
+        { "InstanceId": "GPU_1", "ComponentId": "GPU", "SensorIdBase": 2000 },
+        { "InstanceId": "GPU_2", "ComponentId": "GPU", "SensorIdBase": 3000 },
+        { "InstanceId": "GPU_3", "ComponentId": "GPU", "SensorIdBase": 4000 },
+        { "InstanceId": "GPU_SMA_0", "ComponentId": "GPU_SMA", "SensorIdBase": 5000 },
+        { "InstanceId": "GPU_SMA_1", "ComponentId": "GPU_SMA", "SensorIdBase": 6000 },
+        { "InstanceId": "GPU_SMA_2", "ComponentId": "GPU_SMA", "SensorIdBase": 7000 },
+        { "InstanceId": "GPU_SMA_3", "ComponentId": "GPU_SMA", "SensorIdBase": 8000 },
+        { "InstanceId": "HPM_SMA_0", "ComponentId": "HPM_SMA", "SensorIdBase": 9000 },
+        { "InstanceId": "HPM_SMA_1", "ComponentId": "HPM_SMA", "SensorIdBase": 10000 }
+      ]
+    }
+  ]
+}

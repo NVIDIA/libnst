@@ -1,0 +1,71 @@
+{
+  "contract_version": "3.1",
+  "description": "Published and consumed D-Bus contract of nst-gateway-openbmc. The daemon publishes one interface, the common NST participant interface, with five properties and no method; the runner states are internal. Single source: the build generates contract.hpp and the README tables from this file.",
+  "dbus": {
+    "namespace": "xyz.openbmc_project.Telemetry.NstGateway",
+    "namespace_note": "PLACEHOLDER bus name. The NST team picks a vendor-neutral name (not xyz.openbmc_project, which is reserved for phosphor-dbus-interfaces, and not a vendor name). Changing it is a contract version bump. The interface below is not affected: it is the common participant interface of phosphor-dbus-interfaces.",
+    "interface": "com.nvidia.Telemetry.Nst.Participant",
+    "default_path": "/xyz/openbmc_project/telemetry/nst_gateway"
+  },
+  "participant": {
+    "interface": "com.nvidia.Telemetry.Nst.Participant",
+    "source": "phosphor-dbus-interfaces yaml/com/nvidia/Telemetry/Nst/Participant.interface.yaml",
+    "path": "the object at dbus.default_path, the only interface the daemon serves there",
+    "name": "gateway",
+    "role": "Gateway",
+    "note": "The common read-out every NST participant publishes, found by the interface name alone: the five read-only properties Name, Role, State, Reason and Connected, and no method. Name and Role are constant; State, Reason and Connected announce their changes. Running means the library accepted the configuration and the ingress socket is bound; Connected says whether the egress to the collector is up (false while Running: the egress is being retried). An instance that is not up (the runner's Degraded) is Failed, never Running, with a Reason that clears by itself on the runner's retry. The gateway-specific facts (ingress, egress, the runner's own state names and failure text) are in the journal and in the systemd STATUS line; counters come later as a shared statistics interface."
+  },
+  "state_mapping": [
+    {"runner_state": "Starting", "condition": "no settings reply applied yet (the runner's reason: settings not read yet, or the read problem)",                                                   "participant_state": "Stopped", "reason": "SettingsNotRead",      "connected": false},
+    {"runner_state": "Starting", "condition": "a configuration is applied and the runner is creating its instance",                                                                             "participant_state": "Stopped", "reason": "LibraryNotReady",      "connected": false},
+    {"runner_state": "Stopped",  "condition": "both Enabled and ActuationEnabled false (Desired::run false, not malformed)",                                                                   "participant_state": "Stopped", "reason": "Disabled",             "connected": false},
+    {"runner_state": "Stopped",  "condition": "Desired::malformed with Desired::transport_not_allowed (Transport is not QUICStream)",                                                            "participant_state": "Failed",  "reason": "TransportNotAllowed",  "connected": false},
+    {"runner_state": "Stopped",  "condition": "Desired::malformed otherwise (no endpoint while a switch is on, or an Address that is not a host name or IP address)",                "participant_state": "Failed",  "reason": "InvalidConfiguration", "connected": false},
+    {"runner_state": "Ready",    "condition": "the library accepted the configuration and the ingress is bound, workers running; the collector connection may or may not be up",               "participant_state": "Running", "reason": "None",                 "connected": "the library's connection sample, every second"},
+    {"runner_state": "Degraded", "condition": "the start failed because an ingress socket could not be bound (the runner's detail starts with 'start: failed to bind UDP' or 'start: failed to bind TCP'); the runner retries by itself (2 s doubling to 30 s) and clears it to Running when a retry binds the port, the user changes nothing", "participant_state": "Failed",  "reason": "IngressUnavailable",   "connected": false},
+    {"runner_state": "Degraded", "condition": "the instance ended on its own (the runner's detail starts with 'gateway workers ended: '); the runner retries by itself (2 s doubling to 30 s) and clears it to Running when a start succeeds, the user changes nothing",                               "participant_state": "Failed",  "reason": "LibraryLost",          "connected": false},
+    {"runner_state": "Degraded", "condition": "any other create, configure or start refusal (a URI the library rejects), or no certificate authority for QUIC egress (no certificate in the Truststore, no Truststore configured, or a Truststore that cannot be read before any trust set is in use), or a trust bundle that cannot be written (Desired::fault; the runner's detail starts with 'no certificate authority for the quic:// collector: ', 'Truststore ' or 'trust bundle: '); a store that was read and holds no certificate authority, or no Truststore configured, waits for a Truststore or configuration change, anything else is retried by the runner (2 s doubling to 30 s), also on the next settings change and the next Truststore change, and clears to Running when a start succeeds", "participant_state": "Failed",  "reason": "InvalidConfiguration", "connected": false}
+  ],
+  "settings": {
+    "interface": "xyz.openbmc_project.Telemetry.Nst",
+    "default_path": "/xyz/openbmc_project/telemetry/nst",
+    "default_busname": "xyz.openbmc_project.Settings",
+    "note": "The phosphor-dbus-interfaces interface xyz.openbmc_project.Telemetry.Nst, exactly as merged: these five properties and nothing else. The settings service stores them; the BMC's Redfish layer maps the Redfish TelemetryEndpoint URI onto Address, Port and Transport. A property the daemon does not know is skipped.",
+    "properties": [
+      {"name": "Enabled",           "signature": "b", "meaning": "Forward telemetry when true. The instance runs when this or ActuationEnabled is true; with both false it is stopped."},
+      {"name": "Address",           "signature": "s", "meaning": "Collector host: an IPv4 or IPv6 address or a DNS name. Empty means no collector is configured (Failed, InvalidConfiguration while a switch is on)."},
+      {"name": "Port",              "signature": "q", "meaning": "Collector port. 0 selects the default, 9095."},
+      {"name": "Transport",         "signature": "s", "meaning": "Egress profile, enum xyz.openbmc_project.Telemetry.Nst.Transport.{UDP,QUICStream,QUICDatagram}; the daemon reads the tail after the last dot. Only QUICStream is supported by this gateway (the BMC sits on the customer network, so its egress is TLS 1.3 to the operator's CA); UDP and QUICDatagram read Failed, Reason TransportNotAllowed while a switch is on and Address is set (both switches off read Stopped/Disabled, an empty Address reads Failed/InvalidConfiguration, whatever the Transport) (the journal: `egress transport <value> is not supported on this gateway; QUICStream only`). The enum keeps its three values for other platforms."},
+      {"name": "ActuationEnabled",  "signature": "b", "meaning": "Open the TCP actuation ingress on the telemetry ingress address and port (same address, same port number, TCP instead of UDP) on the QUIC stream. No separate actuation address exists (NST specification 5.1, 9.5, 19). Default false when absent."}
+    ]
+  },
+  "truststore": {
+    "default_busname": "",
+    "default_path": "",
+    "interface": "xyz.openbmc_project.Certs.Certificate",
+    "property": "CertificateString",
+    "meaning": "No default store: the platform names its store with truststore_busname and truststore_path (gateway.conf); without them there is no Truststore to read or watch. The Truststore is the only trust source. Read with ObjectManager.GetManagedObjects at the Truststore path. Every object under it that carries the interface contributes its CertificateString; they are concatenated in object-path order and written to bundle_dir/trust-<content hash>.pem, passed to the gateway as the QUIC trust root. The daemon re-reads on InterfacesAdded, InterfacesRemoved and CertificateString changes under the path and when the service appears; an unchanged bundle keeps the running instance, and while the Truststore cannot be read the last bundle stays in use."
+  },
+  "config": [
+    {"key": "bus",                 "default": "system",                                            "meaning": "D-Bus bus for everything: system, or session for native tests."},
+    {"key": "settings_busname",    "default": "xyz.openbmc_project.Settings",                      "meaning": "Service that hosts the settings object."},
+    {"key": "settings_path",       "default": "/xyz/openbmc_project/telemetry/nst",               "meaning": "Object path of the settings object."},
+    {"key": "settings_interface",  "default": "xyz.openbmc_project.Telemetry.Nst",                "meaning": "Interface of the settings object."},
+    {"key": "truststore_busname",  "default": "",                                                  "meaning": "Certificate manager service holding the authority certificates the QUIC egress trusts. No default: the platform names its store; empty means no Truststore."},
+    {"key": "truststore_path",     "default": "",                                                  "meaning": "Root path of the store's certificate objects. No default, set together with truststore_busname."},
+    {"key": "bundle_dir",          "default": "/run/nst",                                         "meaning": "Directory for the generated trust bundle."},
+    {"key": "dbus_busname",        "default": "<namespace>",                                       "meaning": "Bus name the daemon owns; defaults to the namespace (placeholder, see dbus.namespace_note)."},
+    {"key": "dbus_path",           "default": "/xyz/openbmc_project/telemetry/nst_gateway",       "meaning": "Object path the daemon publishes; it carries the participant interface and nothing else."},
+    {"key": "udp_bind",            "default": "0.0.0.0",                                           "meaning": "Bind address for UDP telemetry ingress; the TCP actuation ingress binds the same address."},
+    {"key": "udp_port",            "default": "10001",                                             "meaning": "UDP telemetry ingress port; the TCP actuation ingress uses the same port number."},
+    {"key": "udp_rcvbuf",          "default": "0",                                                 "meaning": "SO_RCVBUF request for UDP ingress sockets; 0 keeps the system default."},
+    {"key": "quic_server_name",    "default": "",                                                  "meaning": "SNI / certificate name override; empty uses the endpoint host."},
+    {"key": "client_cert_file",    "default": "",                                                  "meaning": "Client certificate for mutual TLS (optional)."},
+    {"key": "client_key_file",     "default": "",                                                  "meaning": "Client key for mutual TLS (optional)."},
+    {"key": "log_level",           "default": "info",                                              "meaning": "error, warning, info or debug."}
+  ],
+  "retired_config": [
+    {"key": "dbus_interface",      "retired_in": "2.0",                                            "meaning": "Interface name of the retired Gateway1 interface. A gateway.conf from an earlier image may still set it: the daemon accepts the line, ignores the value and logs one warning naming the key as retired, so an installed file keeps loading across the upgrade. Remove the line; any other unknown key is still an error."},
+    {"key": "extra_ca_file",       "retired_in": "3.1",                                            "meaning": "A PEM file trusted next to the Truststore. The Truststore named by truststore_busname and truststore_path is the only trust source since 3.1, so a CA cannot stay trusted after it is deleted over Redfish: a gateway.conf from an earlier image may still set the key; the daemon accepts the line, ignores the value and logs one warning naming the key as retired. Install the CA into the Truststore instead."}
+  ]
+}

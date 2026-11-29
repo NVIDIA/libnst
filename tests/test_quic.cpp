@@ -1,0 +1,1073 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
+#include <algorithm>
+#include <arpa/inet.h>
+#include <array>
+#include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
+#include <catch2/matchers/catch_matchers_string.hpp>
+#include <cerrno>
+#include <chrono>
+#include <condition_variable>
+#include <csignal>
+#include <cstdint>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <iterator>
+#include <mutex>
+#include <netinet/in.h>
+#include <optional>
+#include <poll.h>
+#include <stdexcept>
+#include <string>
+#include <string_view>
+#include <sys/socket.h>
+#include <sys/wait.h>
+#include <system_error>
+#include <thread>
+#include <unistd.h>
+#include <vector>
+#include "network_transport_quic.h"
+#include "nst_api.h"
+#include "nst_defs.h"
+#include "private/nst.h"
+#include "private/protocol.h"
+#include "socket.h"
+#include "support/quic_test_probe.h"
+#include "uri.h"
+
+
+using nst::ConfigKey;
+using nst::DispatchFailurePolicy;
+using nst::NetworkHandlers;
+using nst::NetworkPeer;
+using nst::NetworkTransport;
+using nst::NetworkTransportQUIC;
+using nst::Nst;
+using nst::QuicTlsConfig;
+
+static constexpr auto EVENT_TIMEOUT = std::chrono::seconds(5);
+
+
+static nst::QuicEndpoint Parse(std::string_view text)
+{
+    const nst::network::UriParseResult parsed = nst::network::parse_uri(text);
+    if(!parsed)
+        throw std::invalid_argument(parsed.message);
+    return nst::parse_quic_endpoint(parsed.uri);
+}
+
+
+static void run_openssl(const std::vector<std::string> &arguments)
+{
+    std::vector<std::string> owned = arguments;
+    std::vector<char *> argv;
+    argv.push_back(const_cast<char *>("openssl"));
+    for(std::string &argument : owned)
+        argv.push_back(argument.data());
+    argv.push_back(nullptr);
+
+    const pid_t process = fork();
+    if(process < 0)
+        throw std::runtime_error("fork failed");
+    if(process == 0)
+    {
+        execvp(argv[0], argv.data());
+        _exit(127);
+    }
+
+    int status = 0;
+    while(waitpid(process, &status, 0) < 0)
+    {
+        if(errno != EINTR)
+            throw std::runtime_error("waitpid failed");
+    }
+    if(!WIFEXITED(status) || WEXITSTATUS(status) != 0)
+        throw std::runtime_error("openssl command failed");
+}
+
+
+struct TestCertificates
+{
+    std::filesystem::path directory;
+    std::filesystem::path ca_certificate;
+    std::filesystem::path server_certificate;
+    std::filesystem::path server_key;
+
+    TestCertificates() = default;
+    TestCertificates(const TestCertificates &) = delete;
+    TestCertificates &operator=(const TestCertificates &) = delete;
+    TestCertificates(TestCertificates &&other) noexcept
+        : directory(std::move(other.directory))
+        , ca_certificate(std::move(other.ca_certificate))
+        , server_certificate(std::move(other.server_certificate))
+        , server_key(std::move(other.server_key))
+    {
+        other.directory.clear();
+    }
+    TestCertificates &operator=(TestCertificates &&) = delete;
+
+    ~TestCertificates()
+    {
+        if(directory.empty())
+            return;
+        std::error_code error;
+        std::filesystem::remove_all(directory, error);
+    }
+};
+
+
+static TestCertificates GenerateCertificates()
+{
+    const std::string pattern = "/tmp/nst-quic-XXXXXX";
+    std::vector<char> directory_template(pattern.begin(), pattern.end());
+    directory_template.push_back('\0');
+    char *directory = mkdtemp(directory_template.data());
+    if(directory == nullptr)
+        throw std::runtime_error("mkdtemp failed");
+
+    TestCertificates files;
+    files.directory = directory;
+    files.ca_certificate = files.directory / "ca.pem";
+    files.server_certificate = files.directory / "server.pem";
+    files.server_key = files.directory / "server.key";
+    const std::filesystem::path ca_key = files.directory / "ca.key";
+    const std::filesystem::path server_request = files.directory / "server.csr";
+
+    const std::filesystem::path san = files.directory / "san.cnf";
+    {
+        std::ofstream out(san);
+        if(!out)
+            throw std::runtime_error("failed to write the SAN extension file");
+        out << "subjectAltName=DNS:localhost,IP:127.0.0.1\n";
+    }
+    run_openssl({ "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", ca_key.string(), "-out", files.ca_certificate.string(), "-subj", "/CN=Nst Test CA", "-days", "1" });
+    run_openssl({ "req", "-new", "-newkey", "rsa:2048", "-nodes", "-keyout", files.server_key.string(), "-out", server_request.string(), "-subj", "/CN=localhost" });
+    run_openssl({ "x509", "-req", "-in", server_request.string(), "-CA", files.ca_certificate.string(), "-CAkey", ca_key.string(), "-CAcreateserial", "-out", files.server_certificate.string(),
+        "-days", "1", "-extfile", san.string() });
+    return files;
+}
+
+
+static nst::QuicEndpoint LoopbackListener()
+{
+    nst::QuicEndpoint endpoint;
+    endpoint.role = nst::network::Role::LISTEN;
+    endpoint.endpoint.host = "127.0.0.1";
+    endpoint.endpoint.port = 0;
+    return endpoint;
+}
+
+
+static nst::QuicEndpoint LoopbackClient(uint16_t port)
+{
+    nst::QuicEndpoint endpoint;
+    endpoint.endpoint.host = "127.0.0.1";
+    endpoint.endpoint.port = port;
+    return endpoint;
+}
+
+
+static uint16_t BoundPort(const NetworkTransportQUIC &transport)
+{
+    const std::vector<nst::network::BoundAddress> bound = transport.Bound();
+    if(bound.empty())
+        throw std::runtime_error("QUIC listener has no bound address");
+    return bound.front().endpoint.port;
+}
+
+
+// Pick a free UDP port. The socket is closed before the caller binds, so this
+// only narrows the race with another process.
+static uint16_t EphemeralUdpPort()
+{
+    nst::network::FileDescriptor socket_fd(socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0));
+    if(!socket_fd)
+        throw std::runtime_error("udp socket failed");
+    sockaddr_in address{};
+    address.sin_family = AF_INET;
+    address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    if(bind(socket_fd.Get(), reinterpret_cast<const sockaddr *>(&address), sizeof(address)) != 0)
+        throw std::runtime_error("udp bind failed");
+    socklen_t length = sizeof(address);
+    if(getsockname(socket_fd.Get(), reinterpret_cast<sockaddr *>(&address), &length) != 0)
+        throw std::runtime_error("getsockname failed");
+    return ntohs(address.sin_port);
+}
+
+
+// One payload delivered through NetworkHandlers::receive.
+struct ReceivedPayload
+{
+    uint32_t iana_id = 0;
+    uint32_t payload_type_id = 0;
+    std::vector<uint8_t> data;
+    uint64_t connection = 0;
+};
+
+
+class DatagramRecorder
+{
+public:
+    NetworkHandlers Handlers()
+    {
+        NetworkHandlers handlers;
+        handlers.receive = [this](const NetworkPeer &peer, uint32_t iana_id, uint32_t payload_type_id, const uint8_t *data, uint16_t size)
+        {
+            std::scoped_lock lock(_mutex);
+            _payloads.push_back(ReceivedPayload{ iana_id, payload_type_id, std::vector<uint8_t>(data, data + size), peer.connection });
+            _condition.notify_all();
+        };
+        handlers.connection = [this](const NetworkPeer &, bool connected)
+        {
+            std::scoped_lock lock(_mutex);
+            if(connected)
+                ++_connected;
+            else
+                ++_disconnected;
+            _condition.notify_all();
+        };
+        handlers.log = [this](const std::string &message)
+        {
+            std::scoped_lock lock(_mutex);
+            _logs.push_back(message);
+            _condition.notify_all();
+        };
+        return handlers;
+    }
+
+    bool WaitLog(std::string_view text)
+    {
+        std::unique_lock lock(_mutex);
+        return _condition.wait_for(lock, EVENT_TIMEOUT,
+            [this, text] { return std::any_of(_logs.begin(), _logs.end(), [text](const std::string &log) { return log.find(text) != std::string::npos; }); });
+    }
+
+    bool Connected()
+    {
+        std::scoped_lock lock(_mutex);
+        return _connected > 0;
+    }
+
+    bool WaitConnected()
+    {
+        std::unique_lock lock(_mutex);
+        return _condition.wait_for(lock, EVENT_TIMEOUT, [this] { return _connected > 0; });
+    }
+
+    bool WaitPayload()
+    {
+        std::unique_lock lock(_mutex);
+        return _condition.wait_for(lock, EVENT_TIMEOUT, [this] { return !_payloads.empty(); });
+    }
+
+    bool WaitPayloadType(uint32_t payload_type_id)
+    {
+        std::unique_lock lock(_mutex);
+        return _condition.wait_for(lock, EVENT_TIMEOUT,
+            [this, payload_type_id] { return std::any_of(_payloads.begin(), _payloads.end(), [payload_type_id](const ReceivedPayload &p) { return p.payload_type_id == payload_type_id; }); });
+    }
+
+    bool WaitCount(size_t count)
+    {
+        std::unique_lock lock(_mutex);
+        return _condition.wait_for(lock, EVENT_TIMEOUT, [this, count] { return _payloads.size() >= count; });
+    }
+
+    std::vector<ReceivedPayload> All()
+    {
+        std::scoped_lock lock(_mutex);
+        return _payloads;
+    }
+
+    ReceivedPayload First()
+    {
+        std::scoped_lock lock(_mutex);
+        return _payloads.at(0);
+    }
+
+    ReceivedPayload OfType(uint32_t payload_type_id)
+    {
+        std::scoped_lock lock(_mutex);
+        for(const ReceivedPayload &payload : _payloads)
+        {
+            if(payload.payload_type_id == payload_type_id)
+                return payload;
+        }
+        throw std::runtime_error("no payload of the requested type was received");
+    }
+
+private:
+    std::mutex _mutex;
+    std::condition_variable _condition;
+    std::vector<ReceivedPayload> _payloads;
+    std::vector<std::string> _logs;
+    size_t _connected = 0;
+    size_t _disconnected = 0;
+};
+
+
+static QuicTlsConfig ServerTls(const TestCertificates &certificates)
+{
+    QuicTlsConfig tls;
+    tls.certificate_path = certificates.server_certificate.string();
+    tls.private_key_path = certificates.server_key.string();
+    return tls;
+}
+
+
+static QuicTlsConfig ClientTls(const TestCertificates &certificates)
+{
+    QuicTlsConfig tls;
+    tls.ca_path = certificates.ca_certificate.string();
+    tls.server_name = "localhost";
+    return tls;
+}
+
+
+static std::string QuicUrl(const std::string &host, uint16_t port, nst::network::Role role, const QuicTlsConfig &tls = {})
+{
+    std::vector<std::string> options;
+    if(role == nst::network::Role::LISTEN)
+        options.emplace_back("listen");
+    if(!tls.ca_path.empty())
+        options.push_back("ca=" + nst::network::percent_encode(tls.ca_path));
+    if(!tls.certificate_path.empty())
+        options.push_back("cert=" + nst::network::percent_encode(tls.certificate_path));
+    if(!tls.private_key_path.empty())
+        options.push_back("key=" + nst::network::percent_encode(tls.private_key_path));
+    if(!tls.server_name.empty())
+        options.push_back("server_name=" + nst::network::percent_encode(tls.server_name));
+
+    std::string url = "quic://" + host + ":" + std::to_string(port);
+    for(size_t index = 0; index < options.size(); ++index)
+    {
+        url += (index == 0 ? '?' : '&');
+        url += options[index];
+    }
+    return url;
+}
+
+
+TEST_CASE("Percent-encoding leaves only ASCII unreserved bytes", "[quic][uri]")
+{
+    const std::string high(1, static_cast<char>(0xE9));
+    CHECK(nst::network::percent_encode("aZ0-._~/ ") == "aZ0-._~%2F%20");
+    CHECK(nst::network::percent_encode(high) == "%E9");
+}
+
+
+TEST_CASE("QUIC endpoint parser accepts connect and listen", "[quic][uri]")
+{
+    const nst::QuicEndpoint connect = Parse("quic://collector.example.com:4433");
+    CHECK(connect.role == nst::network::Role::CONNECT);
+    CHECK(connect.endpoint.host == "collector.example.com");
+    CHECK(connect.endpoint.port == 4433);
+
+    const nst::QuicEndpoint listen = Parse("quic://:9443?listen");
+    CHECK(listen.role == nst::network::Role::LISTEN);
+    CHECK(listen.endpoint.host.empty());
+    CHECK(listen.endpoint.port == 9443);
+
+    const nst::QuicEndpoint tls = Parse("quic://collector.example.com:4433?ca=%2Fetc%2Fca.pem&cert=%2Fetc%2Fcert.pem&key=%2Fetc%2Fkey.pem&server_name=collector");
+    CHECK(tls.role == nst::network::Role::CONNECT);
+    CHECK(tls.tls.ca_path == "/etc/ca.pem");
+    CHECK(tls.tls.certificate_path == "/etc/cert.pem");
+    CHECK(tls.tls.private_key_path == "/etc/key.pem");
+    CHECK(tls.tls.server_name == "collector");
+
+    const nst::QuicEndpoint listen_tls = Parse("quic://:9443?listen&cert=%2Fc.pem&key=%2Fk.pem");
+    CHECK(listen_tls.role == nst::network::Role::LISTEN);
+    CHECK(listen_tls.tls.certificate_path == "/c.pem");
+    CHECK(listen_tls.tls.private_key_path == "/k.pem");
+
+    CHECK_FALSE(connect.stream);
+    CHECK(Parse("quic://:9443?listen&mode=stream").stream);
+    CHECK_FALSE(Parse("quic://collector.example.com:4433?mode=datagram").stream);
+
+    CHECK_THROWS_WITH(Parse("quic://:9443"), Catch::Matchers::ContainsSubstring("requires a host"));
+    CHECK_THROWS_WITH(Parse("quic://collector.example.com:4433?mode=streams"), Catch::Matchers::ContainsSubstring("expected stream or datagram"));
+    CHECK_THROWS_WITH(Parse("quic://collector.example.com:4433?retry=1"), Catch::Matchers::ContainsSubstring("invalid QUIC URI option"));
+    CHECK_THROWS_WITH(Parse("quic://collector.example.com:4433?listen=1"), Catch::Matchers::ContainsSubstring("takes no value"));
+    CHECK_THROWS_WITH(Parse("quic://collector.example.com:4433?ca=a&ca=b"), Catch::Matchers::ContainsSubstring("more than once"));
+    CHECK_THROWS_WITH(Parse("quic://collector.example.com:4433?ca"), Catch::Matchers::ContainsSubstring("requires a value"));
+    CHECK_THROWS_WITH(Parse("quic://collector.example.com:4433?cert=%2"), Catch::Matchers::ContainsSubstring("percent-encoding"));
+    CHECK_THROWS_WITH(Parse("quic://collector.example.com:4433?cert=%zz"), Catch::Matchers::ContainsSubstring("percent-encoding"));
+    CHECK_THROWS_WITH(Parse("udp://collector.example.com:4433"), Catch::Matchers::ContainsSubstring("scheme must be quic"));
+}
+
+
+TEST_CASE("QUIC dispatch fails until a peer is connected", "[quic][network]")
+{
+    const auto transport = NetworkTransport::Create("quic://127.0.0.1:9");
+    transport->Start();
+    const uint8_t byte = 1;
+    REQUIRE(transport->AddPayload(32473, 1, &byte, sizeof(byte)));
+    REQUIRE_THROWS_AS(transport->DispatchPayloads(), std::system_error);
+}
+
+
+TEST_CASE("QUIC listen requires a certificate pair", "[quic][tls]")
+{
+    const auto transport = NetworkTransport::Create("quic://127.0.0.1:9?listen");
+    REQUIRE_THROWS_WITH(transport->Start(), Catch::Matchers::ContainsSubstring("requires a certificate"));
+
+    QuicTlsConfig certificate_only;
+    certificate_only.certificate_path = "server.pem";
+    REQUIRE_THROWS_WITH(static_cast<NetworkTransportQUIC *>(transport.get())->SetTls(certificate_only), Catch::Matchers::ContainsSubstring("must both be set"));
+}
+
+
+TEST_CASE("QUIC datagrams travel from a client to a listener", "[quic][network]")
+{
+    const TestCertificates certificates = GenerateCertificates();
+    DatagramRecorder recorder;
+
+    auto listener = std::make_unique<NetworkTransportQUIC>(LoopbackListener(), recorder.Handlers());
+    listener->SetTls(ServerTls(certificates));
+    listener->Start();
+
+    auto client = std::make_unique<NetworkTransportQUIC>(LoopbackClient(BoundPort(*listener)), NetworkHandlers{});
+    client->SetTls(ClientTls(certificates));
+    client->Start();
+
+    const std::vector<uint8_t> payload{ 1, 7 };
+    const auto deadline = std::chrono::steady_clock::now() + EVENT_TIMEOUT;
+    bool sent = false;
+    while(std::chrono::steady_clock::now() < deadline)
+    {
+        REQUIRE(client->AddPayload(32473, 5, payload.data(), static_cast<uint16_t>(payload.size())));
+        try
+        {
+            client->DispatchPayloads();
+            sent = true;
+            break;
+        }
+        catch(const std::system_error &)
+        {
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+    }
+    REQUIRE(sent);
+    REQUIRE(recorder.WaitPayload());
+    const ReceivedPayload received = recorder.First();
+    CHECK(received.iana_id == 32473);
+    CHECK(received.payload_type_id == 5);
+    CHECK(received.data == payload);
+
+    client->Stop();
+    client->Join();
+    client.reset();
+    listener->Stop();
+    listener->Join();
+}
+
+
+TEST_CASE("QUIC stream mode carries containers both ways on one stream", "[quic][network][stream]")
+{
+    const TestCertificates certificates = GenerateCertificates();
+    DatagramRecorder server;
+    DatagramRecorder client_side;
+
+    nst::QuicEndpoint listen = LoopbackListener();
+    listen.stream = true;
+    auto listener = std::make_unique<NetworkTransportQUIC>(listen, server.Handlers());
+    listener->SetTls(ServerTls(certificates));
+    listener->Start();
+
+    nst::QuicEndpoint connect = LoopbackClient(BoundPort(*listener));
+    connect.stream = true;
+    auto client = std::make_unique<NetworkTransportQUIC>(connect, client_side.Handlers());
+    client->SetTls(ClientTls(certificates));
+    // No datagram limit applies to a stream
+    client->SetPacketSize(200000);
+    client->Start();
+    REQUIRE(client_side.WaitConnected());
+
+    const std::vector<uint8_t> small{ 1, 7 };
+    const std::vector<uint8_t> large(60000, 0xab);
+    REQUIRE(client->AddPayload(32473, 1, small.data(), static_cast<uint16_t>(small.size())));
+    REQUIRE(client->AddPayload(32473, 2, large.data(), static_cast<uint16_t>(large.size())));
+    REQUIRE(client->DispatchPayloads());
+    REQUIRE(client->AddPayload(32473, 3, small.data(), static_cast<uint16_t>(small.size())));
+    REQUIRE(client->DispatchPayloads());
+    REQUIRE(server.WaitCount(3));
+    const std::vector<ReceivedPayload> received = server.All();
+    REQUIRE(received.size() == 3);
+    CHECK(received[0].payload_type_id == 1);
+    CHECK(received[0].data == small);
+    CHECK(received[1].payload_type_id == 2);
+    CHECK(received[1].data == large);
+    CHECK(received[2].payload_type_id == 3);
+
+    // The listener replies on the sender's stream
+    NetworkPeer peer;
+    peer.connection = received[0].connection;
+    REQUIRE(listener->AddPayload(32473, 4, small.data(), static_cast<uint16_t>(small.size())));
+    CHECK(listener->DispatchPayloads(&peer));
+    REQUIRE(client_side.WaitPayloadType(4));
+    CHECK(client_side.OfType(4).data == small);
+
+    client->Stop();
+    client->Join();
+    client.reset();
+    listener->Stop();
+    listener->Join();
+}
+
+
+TEST_CASE("QUIC endpoint URL validates TLS material", "[quic][config]")
+{
+    const nst::NstPtr nst = Nst::Create();
+
+    // A listener without a certificate is rejected when the transport starts.
+    REQUIRE_THROWS_WITH(nst->SetConfig(ConfigKey::ENDPOINT_URL, QuicUrl("127.0.0.1", 9, nst::network::Role::LISTEN)), Catch::Matchers::ContainsSubstring("requires a certificate"));
+
+    // A certificate without its matching key is rejected.
+    QuicTlsConfig certificate_only;
+    certificate_only.certificate_path = "server.pem";
+    REQUIRE_THROWS_WITH(nst->SetConfig(ConfigKey::ENDPOINT_URL, QuicUrl("127.0.0.1", 9, nst::network::Role::LISTEN, certificate_only)), Catch::Matchers::ContainsSubstring("must both be set"));
+
+    // A path with reserved characters is percent-encoded and round-trips through the parser.
+    QuicTlsConfig client;
+    client.ca_path = "/etc/nst/ca.pem";
+    client.server_name = "collector";
+    const std::string encoded = QuicUrl("127.0.0.1", 4433, nst::network::Role::CONNECT, client);
+    CHECK_THAT(encoded, Catch::Matchers::ContainsSubstring("ca=%2Fetc%2Fnst%2Fca.pem"));
+    CHECK_THAT(encoded, Catch::Matchers::ContainsSubstring("server_name=collector"));
+    CHECK(Parse(encoded).tls.ca_path == "/etc/nst/ca.pem");
+}
+
+
+TEST_CASE("Nst dispatches telemetry over QUIC", "[quic][e2e]")
+{
+    const TestCertificates certificates = GenerateCertificates();
+    DatagramRecorder recorder;
+    auto listener = std::make_unique<NetworkTransportQUIC>(LoopbackListener(), recorder.Handlers());
+    listener->SetTls(ServerTls(certificates));
+    listener->Start();
+
+    const nst::NstPtr nst = Nst::Create();
+    nst->SetConfig(ConfigKey::DISPATCH_FAILURE_POLICY, DispatchFailurePolicy::RETAIN_BUFFERED);
+    nst->SetConfig(ConfigKey::ENDPOINT_URL, QuicUrl("127.0.0.1", BoundPort(*listener), nst::network::Role::CONNECT, ClientTls(certificates)));
+    nst->SetConfig(ConfigKey::TRANSPORT_PACKET_SIZE, 1024ULL);
+    REQUIRE(std::get<uint64_t>(nst->GetConfig(ConfigKey::TRANSPORT_PACKET_SIZE)) == 1024);
+    nst->SetConfig(ConfigKey::ACTIVE, true);
+
+    nst::Device *device = nst->AddDevice(32473, 1, 1);
+    nst::Reading *reading = device->AcquireReading(1, Nst::Precision::FLOAT32);
+    reading->AddValue(1.25f);
+
+    const auto deadline = std::chrono::steady_clock::now() + EVENT_TIMEOUT;
+    bool sent = false;
+    while(std::chrono::steady_clock::now() < deadline)
+    {
+        if(nst->Dispatch())
+        {
+            sent = true;
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    REQUIRE(sent);
+    REQUIRE(recorder.WaitPayloadType(nst::PAYLOAD_TYPE_TIMESERIES_V1));
+
+    const ReceivedPayload timeseries_payload = recorder.OfType(nst::PAYLOAD_TYPE_TIMESERIES_V1);
+    flatbuffers::Verifier verifier(timeseries_payload.data.data(), timeseries_payload.data.size());
+    REQUIRE(verifier.VerifyBuffer<nst::protocol::Timeseries>(nullptr));
+    const auto *timeseries = flatbuffers::GetRoot<nst::protocol::Timeseries>(timeseries_payload.data.data());
+    REQUIRE(timeseries->readings() != nullptr);
+    REQUIRE(timeseries->readings()->size() == 1);
+    const auto *parsed_reading = timeseries->readings()->Get(0);
+    REQUIRE(parsed_reading->sensor_id() == 1);
+    const auto *readings = parsed_reading->instance_as_InstanceReadingsArrayFloat32();
+    REQUIRE(readings != nullptr);
+    REQUIRE(readings->items() != nullptr);
+    REQUIRE(readings->items()->size() == 1);
+    REQUIRE(readings->items()->Get(0)->values() != nullptr);
+    REQUIRE(readings->items()->Get(0)->values()->size() == 1);
+    REQUIRE(readings->items()->Get(0)->values()->Get(0) == 1.25f);
+
+    device->ReleaseReading(reading);
+
+    listener->Stop();
+    listener->Join();
+}
+
+
+TEST_CASE("QUIC stop before start does not block Join", "[quic][network]")
+{
+    const auto transport = NetworkTransport::Create("quic://127.0.0.1:9");
+    transport->Stop();
+    transport->Start();
+    const auto before = std::chrono::steady_clock::now();
+    transport->Join();
+    CHECK(std::chrono::steady_clock::now() - before < EVENT_TIMEOUT);
+}
+
+
+TEST_CASE("QUIC worker contains a throwing failure notification", "[quic][network]")
+{
+    std::mutex mutex;
+    std::condition_variable condition;
+    std::exception_ptr failure;
+    int notifications = 0;
+    NetworkHandlers handlers;
+    handlers.log = [](const std::string &) { throw std::runtime_error("log failed"); };
+    handlers.failure = [&](std::exception_ptr error)
+    {
+        {
+            std::scoped_lock lock(mutex);
+            failure = std::move(error);
+            ++notifications;
+        }
+        condition.notify_one();
+        throw std::logic_error("failure callback failed");
+    };
+
+    const auto transport = NetworkTransport::Create("quic://127.0.0.1:9", std::move(handlers));
+    transport->Start();
+    {
+        std::unique_lock lock(mutex);
+        REQUIRE(condition.wait_for(lock, EVENT_TIMEOUT, [&] { return failure != nullptr; }));
+    }
+    transport->Stop();
+    transport->Join();
+    CHECK(notifications == 1);
+    REQUIRE(failure != nullptr);
+    CHECK_THROWS_WITH(std::rethrow_exception(failure), "log failed");
+}
+
+
+TEST_CASE("QUIC listener reloads credentials in place from a new endpoint URL", "[quic][tls]")
+{
+    const TestCertificates original = GenerateCertificates();
+    const TestCertificates rotated = GenerateCertificates();
+    const uint16_t port = EphemeralUdpPort();
+
+    const nst::NstPtr listener = Nst::Create();
+    listener->SetConfig(ConfigKey::TELEMETRY_INTERVAL_MS, 10000ULL);
+    listener->SetConfig(ConfigKey::TELEMETRY_AUTO_SEND, true);
+    listener->SetConfig(ConfigKey::ENDPOINT_URL, QuicUrl("127.0.0.1", port, nst::network::Role::LISTEN, ServerTls(original)));
+    listener->SetConfig(ConfigKey::ACTIVE, true);
+
+    // Buffer telemetry so the worker schedules a deadline we can watch across the reload.
+    nst::Device *device = listener->AddDevice(32473, 1, 1);
+    nst::Reading *reading = device->AcquireReading(1, Nst::Precision::FLOAT32);
+    reading->AddValue(1.5f);
+    const auto deadline = QuicTestProbe::TelemetryDeadline(listener.get());
+    REQUIRE(deadline.has_value());
+
+    // A client that trusts the original CA connects to the first credentials.
+    DatagramRecorder original_client;
+    auto client = std::make_unique<NetworkTransportQUIC>(LoopbackClient(port), original_client.Handlers());
+    client->SetTls(ClientTls(original));
+    client->Start();
+    REQUIRE(original_client.WaitConnected());
+    client->Stop();
+    client->Join();
+
+    // Only the TLS material changes, so the listener keeps its socket and reloads credentials in place.
+    listener->SetConfig(ConfigKey::ENDPOINT_URL, QuicUrl("127.0.0.1", port, nst::network::Role::LISTEN, ServerTls(rotated)));
+    CHECK(QuicTestProbe::TelemetryDeadline(listener.get()) == deadline);
+
+    // A client that trusts the rotated CA connects on the same port after the reload.
+    DatagramRecorder rotated_client;
+    auto replacement = std::make_unique<NetworkTransportQUIC>(LoopbackClient(port), rotated_client.Handlers());
+    replacement->SetTls(ClientTls(rotated));
+    replacement->Start();
+    REQUIRE(rotated_client.WaitConnected());
+    replacement->Stop();
+    replacement->Join();
+
+    device->ReleaseReading(reading);
+}
+
+
+static std::string ReadText(const std::filesystem::path &path)
+{
+    std::ifstream file(path, std::ios::binary);
+    if(!file)
+        throw std::runtime_error("cannot open " + path.string());
+    return std::string{ std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>() };
+}
+
+
+// Points OpenSSL's default verify paths, which MsQuic loads as the system roots, at one file
+class ScopedSystemRoots
+{
+public:
+    explicit ScopedSystemRoots(const std::filesystem::path &file)
+    {
+        if(const char *previous = std::getenv(VARIABLE))
+            _previous = previous;
+        setenv(VARIABLE, file.c_str(), 1);
+    }
+    ~ScopedSystemRoots()
+    {
+        if(_previous)
+            setenv(VARIABLE, _previous->c_str(), 1);
+        else
+            unsetenv(VARIABLE);
+    }
+    ScopedSystemRoots(const ScopedSystemRoots &) = delete;
+    ScopedSystemRoots &operator=(const ScopedSystemRoots &) = delete;
+
+private:
+    static constexpr const char *VARIABLE = "SSL_CERT_FILE";
+    std::optional<std::string> _previous;
+};
+
+
+static constexpr std::string_view UNTRUSTED_CHAIN = "does not chain to the configured CA";
+
+
+TEST_CASE("PEM certificates decode to DER in file order", "[quic][tls]")
+{
+    const TestCertificates certificates = GenerateCertificates();
+    const std::filesystem::path der = certificates.directory / "ca.der";
+    run_openssl({ "x509", "-in", certificates.ca_certificate.string(), "-outform", "DER", "-out", der.string() });
+    const std::string ca_der = ReadText(der);
+
+    const std::string text = "comment\n" + ReadText(certificates.server_certificate) + "between\n" + ReadText(certificates.ca_certificate);
+    const std::vector<std::vector<uint8_t>> decoded = nst::pem_certificates(text);
+    REQUIRE(decoded.size() == 2);
+    CHECK(decoded[1] == std::vector<uint8_t>(ca_der.begin(), ca_der.end()));
+
+    CHECK(nst::pem_certificates("no certificates").empty());
+    CHECK_THROWS_WITH(nst::pem_certificates("-----BEGIN CERTIFICATE-----\nAAAA\n"), Catch::Matchers::ContainsSubstring("unterminated"));
+    CHECK_THROWS_WITH(nst::pem_certificates("-----BEGIN CERTIFICATE-----\nA*AA\n-----END CERTIFICATE-----\n"), Catch::Matchers::ContainsSubstring("invalid base64"));
+}
+
+
+// Decodes one PEM body; the decoder does not check that the bytes are a certificate
+static std::string DecodePemBody(std::string_view body)
+{
+    const std::vector<std::vector<uint8_t>> decoded = nst::pem_certificates("-----BEGIN CERTIFICATE-----\n" + std::string(body) + "\n-----END CERTIFICATE-----\n");
+    if(decoded.size() != 1)
+        throw std::runtime_error("expected one PEM block");
+    return std::string(decoded.front().begin(), decoded.front().end());
+}
+
+
+TEST_CASE("PEM base64 decoding handles padding, whitespace, and invalid characters", "[quic][tls]")
+{
+    CHECK(DecodePemBody("TWFu") == "Man");
+    CHECK(DecodePemBody("TWE=") == "Ma");
+    CHECK(DecodePemBody("TQ==") == "M");
+    CHECK(DecodePemBody("").empty());
+    CHECK(DecodePemBody("TWFu\r\nTWFu\n TQ==") == "ManManM");
+    CHECK(DecodePemBody("AP8+/w==") == std::string("\x00\xff\x3e\xff", 4));
+
+    CHECK_THROWS_WITH(DecodePemBody("TW-u"), Catch::Matchers::ContainsSubstring("invalid base64"));
+    CHECK_THROWS_WITH(DecodePemBody("TW_u"), Catch::Matchers::ContainsSubstring("invalid base64"));
+    CHECK_THROWS_WITH(DecodePemBody("TWFu\x80"), Catch::Matchers::ContainsSubstring("invalid base64"));
+}
+
+
+TEST_CASE("The last PKCS#7 certificate is the chain's trust anchor", "[quic][tls]")
+{
+    const TestCertificates certificates = GenerateCertificates();
+    const std::filesystem::path chain = certificates.directory / "chain.pem";
+    {
+        std::ofstream out(chain, std::ios::binary);
+        out << ReadText(certificates.server_certificate) << ReadText(certificates.ca_certificate);
+    }
+    const std::filesystem::path p7 = certificates.directory / "chain.p7b";
+    run_openssl({ "crl2pkcs7", "-nocrl", "-certfile", chain.string(), "-outform", "DER", "-out", p7.string() });
+    const std::string bytes = ReadText(p7);
+    const auto *data = reinterpret_cast<const uint8_t *>(bytes.data());
+
+    const std::vector<std::vector<uint8_t>> ca = nst::pem_certificates(ReadText(certificates.ca_certificate));
+    REQUIRE(ca.size() == 1);
+    CHECK(nst::last_pkcs7_certificate(data, bytes.size()) == ca.front());
+
+    CHECK(nst::last_pkcs7_certificate(nullptr, 0).empty());
+    CHECK(nst::last_pkcs7_certificate(data, bytes.size() - 1).empty());
+    CHECK(nst::last_pkcs7_certificate(data, bytes.size() / 2).empty());
+    const std::array<uint8_t, 4> garbage{ 0x30, 0x84, 0xFF, 0xFF };
+    CHECK(nst::last_pkcs7_certificate(garbage.data(), garbage.size()).empty());
+}
+
+
+TEST_CASE("QUIC connections retain their CA across listener reloads", "[quic][tls]")
+{
+    const TestCertificates original = GenerateCertificates();
+    const TestCertificates rotated = GenerateCertificates();
+    DatagramRecorder server;
+    NetworkTransportQUIC listener(LoopbackListener(), server.Handlers());
+    QuicTlsConfig tls = ServerTls(original);
+    tls.ca_path = original.ca_certificate.string();
+    listener.SetTls(tls);
+    listener.Start();
+
+    DatagramRecorder peer;
+    NetworkTransportQUIC client(LoopbackClient(BoundPort(listener)), peer.Handlers());
+    QuicTlsConfig client_tls = ClientTls(original);
+    client_tls.certificate_path = original.server_certificate.string();
+    client_tls.private_key_path = original.server_key.string();
+    client.SetTls(client_tls);
+    client.Start();
+    REQUIRE(server.WaitConnected());
+
+    const std::filesystem::path p7 = original.directory / "anchor.p7b";
+    run_openssl({ "crl2pkcs7", "-nocrl", "-certfile", original.ca_certificate.string(), "-outform", "DER", "-out", p7.string() });
+    std::string bytes = ReadText(p7);
+    QUIC_BUFFER chain{ static_cast<uint32_t>(bytes.size()), reinterpret_cast<uint8_t *>(bytes.data()) };
+    REQUIRE(QuicTestProbe::TrustedChain(listener, chain));
+
+    tls = ServerTls(rotated);
+    tls.ca_path = rotated.ca_certificate.string();
+    listener.ReplaceTls(tls);
+    CHECK(QuicTestProbe::TrustedChain(listener, chain));
+
+    tls.ca_path.clear();
+    listener.ReplaceTls(tls);
+    CHECK(QuicTestProbe::TrustedChain(listener, chain));
+    client.Stop();
+    client.Join();
+}
+
+
+TEST_CASE("QUIC client with a CA file does not trust the system roots", "[quic][tls]")
+{
+    const TestCertificates configured = GenerateCertificates();
+    const TestCertificates system = GenerateCertificates();
+    const ScopedSystemRoots roots(system.ca_certificate);
+
+    auto listener = std::make_unique<NetworkTransportQUIC>(LoopbackListener(), NetworkHandlers{});
+    listener->SetTls(ServerTls(system));
+    listener->Start();
+
+    // Without a CA file the client trusts the system roots, which hold the server's issuer.
+    DatagramRecorder system_client;
+    auto client = std::make_unique<NetworkTransportQUIC>(LoopbackClient(BoundPort(*listener)), system_client.Handlers());
+    QuicTlsConfig system_tls;
+    system_tls.server_name = "localhost";
+    client->SetTls(system_tls);
+    client->Start();
+    REQUIRE(system_client.WaitConnected());
+    client->Stop();
+    client->Join();
+
+    // With a CA file only that CA is trusted, so the same server is refused.
+    DatagramRecorder configured_client;
+    auto refused = std::make_unique<NetworkTransportQUIC>(LoopbackClient(BoundPort(*listener)), configured_client.Handlers());
+    refused->SetTls(ClientTls(configured));
+    refused->Start();
+    CHECK(configured_client.WaitLog(UNTRUSTED_CHAIN));
+    CHECK_FALSE(configured_client.Connected());
+    refused->Stop();
+    refused->Join();
+}
+
+
+TEST_CASE("QUIC listener with a CA file does not trust client certificates from the system roots", "[quic][tls]")
+{
+    const TestCertificates configured = GenerateCertificates();
+    const TestCertificates system = GenerateCertificates();
+    const ScopedSystemRoots roots(system.ca_certificate);
+
+    DatagramRecorder server;
+    auto listener = std::make_unique<NetworkTransportQUIC>(LoopbackListener(), server.Handlers());
+    QuicTlsConfig server_tls = ServerTls(configured);
+    server_tls.ca_path = configured.ca_certificate.string();
+    listener->SetTls(server_tls);
+    listener->Start();
+
+    // The client presents a certificate issued by the system-trusted CA, not the listener's CA.
+    auto client = std::make_unique<NetworkTransportQUIC>(LoopbackClient(BoundPort(*listener)), NetworkHandlers{});
+    QuicTlsConfig client_tls = ClientTls(configured);
+    client_tls.certificate_path = system.server_certificate.string();
+    client_tls.private_key_path = system.server_key.string();
+    client->SetTls(client_tls);
+    client->Start();
+    CHECK(server.WaitLog(UNTRUSTED_CHAIN));
+    CHECK_FALSE(server.Connected());
+    client->Stop();
+    client->Join();
+}
+
+// nstener is a separate process. Its stdout and stderr share one pipe.
+struct NstenerProcess
+{
+    pid_t _pid = -1;
+    int _output = -1;
+
+    explicit NstenerProcess(std::vector<std::string> arguments)
+    {
+        std::vector<char *> argv;
+        argv.reserve(arguments.size() + 1);
+        for(std::string &argument : arguments)
+            argv.push_back(argument.data());
+        argv.push_back(nullptr);
+
+        int pipes[2] = { -1, -1 };
+        if(pipe(pipes) != 0)
+            throw std::runtime_error("pipe failed");
+        const pid_t process = fork();
+        if(process < 0)
+        {
+            close(pipes[0]);
+            close(pipes[1]);
+            throw std::runtime_error("fork failed");
+        }
+        if(process == 0)
+        {
+            dup2(pipes[1], STDOUT_FILENO);
+            dup2(pipes[1], STDERR_FILENO);
+            close(pipes[0]);
+            close(pipes[1]);
+            execv(argv[0], argv.data());
+            _exit(127);
+        }
+        close(pipes[1]);
+        _pid = process;
+        _output = pipes[0];
+    }
+
+    NstenerProcess(const NstenerProcess &) = delete;
+    NstenerProcess &operator=(const NstenerProcess &) = delete;
+
+    ~NstenerProcess()
+    {
+        if(_pid > 0)
+        {
+            kill(_pid, SIGKILL);
+            int status = 0;
+            while(waitpid(_pid, &status, 0) < 0 && errno == EINTR)
+            {
+            }
+        }
+        if(_output >= 0)
+            close(_output);
+    }
+
+    int Output() const
+    {
+        return _output;
+    }
+
+    void Interrupt() const
+    {
+        kill(_pid, SIGINT);
+    }
+
+    int Wait()
+    {
+        int status = 0;
+        while(waitpid(_pid, &status, 0) < 0)
+        {
+            if(errno != EINTR)
+                throw std::runtime_error("waitpid failed");
+        }
+        _pid = -1;
+        return status;
+    }
+};
+
+
+static std::string ReadUntil(int fd, std::string_view expected, std::chrono::milliseconds timeout)
+{
+    std::string collected;
+    const auto deadline = std::chrono::steady_clock::now() + timeout;
+    while(collected.find(expected) == std::string::npos && std::chrono::steady_clock::now() < deadline)
+    {
+        const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - std::chrono::steady_clock::now());
+        pollfd ready{ fd, POLLIN, 0 };
+        const int result = poll(&ready, 1, static_cast<int>(std::max<std::chrono::milliseconds::rep>(remaining.count(), 0)));
+        if(result < 0)
+        {
+            if(errno == EINTR)
+                continue;
+            throw std::runtime_error("poll failed");
+        }
+        if(result == 0)
+            break;
+        std::array<char, 1024> buffer{};
+        const ssize_t count = read(fd, buffer.data(), buffer.size());
+        if(count < 0)
+        {
+            if(errno == EINTR)
+                continue;
+            throw std::runtime_error("read failed");
+        }
+        if(count == 0)
+            break;
+        collected.append(buffer.data(), static_cast<size_t>(count));
+    }
+    return collected;
+}
+
+
+TEST_CASE("Nstener decodes one QUIC payload", "[nstener][quic]")
+{
+    const bool stream = GENERATE(false, true);
+    const TestCertificates certificates = GenerateCertificates();
+    uint16_t port = 0;
+    for(int attempt = 0; attempt < 8 && port < 1024; ++attempt)
+        port = EphemeralUdpPort();
+    REQUIRE(port >= 1024);
+
+    const std::string mode = stream ? "stream" : "datagram";
+    NstenerProcess nstener({
+        NSTENER_EXECUTABLE_PATH,
+        "--host",
+        "127.0.0.1",
+        "--port",
+        std::to_string(port),
+        "--transport",
+        "quic",
+        "--cert",
+        certificates.server_certificate.string(),
+        "--key",
+        certificates.server_key.string(),
+        "--quic-mode",
+        mode,
+    });
+    std::string output = ReadUntil(nstener.Output(), "nstener listening", EVENT_TIMEOUT);
+    INFO(output);
+    REQUIRE(output.find("nstener listening") != std::string::npos);
+
+    nst::QuicEndpoint endpoint = LoopbackClient(port);
+    endpoint.stream = stream;
+    auto client = std::make_unique<NetworkTransportQUIC>(std::move(endpoint), NetworkHandlers{});
+    client->SetTls(ClientTls(certificates));
+    client->Start();
+
+    const std::vector<uint8_t> payload{ 1, 7 };
+    const auto deadline = std::chrono::steady_clock::now() + EVENT_TIMEOUT;
+    bool sent = false;
+    while(std::chrono::steady_clock::now() < deadline)
+    {
+        REQUIRE(client->AddPayload(32473, 5, payload.data(), static_cast<uint16_t>(payload.size())));
+        try
+        {
+            client->DispatchPayloads();
+            sent = true;
+            break;
+        }
+        catch(const std::system_error &)
+        {
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+    }
+    REQUIRE(sent);
+    output += ReadUntil(nstener.Output(), "0x0107", EVENT_TIMEOUT);
+    client->Stop();
+    client->Join();
+    nstener.Interrupt();
+    const int status = nstener.Wait();
+    output += ReadUntil(nstener.Output(), "raw payloads:", EVENT_TIMEOUT);
+    INFO(output);
+    INFO(mode);
+    CHECK(WIFEXITED(status));
+    CHECK(WEXITSTATUS(status) == 0);
+    CHECK(output.find("0x0107") != std::string::npos);
+    CHECK(output.find("total datagrams:\t1\n") != std::string::npos);
+    CHECK(output.find("total payloads:\t1\n") != std::string::npos);
+    CHECK(output.find("raw payloads:\t\t1\n") != std::string::npos);
+}

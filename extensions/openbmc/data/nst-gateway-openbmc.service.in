@@ -1,0 +1,53 @@
+[Unit]
+Description=NST gateway (OpenBMC extension)
+# Every exit path of the daemon ends in a restart (see Restart=); never rate-limit it.
+StartLimitIntervalSec=0
+Documentation=file://@CMAKE_INSTALL_FULL_DOCDIR@/openbmc/README.md
+After=network.target dbus.service xyz.openbmc_project.Settings.service phosphor-certificate-manager@tls-client-trust.service
+Wants=xyz.openbmc_project.Settings.service
+
+[Service]
+Type=notify
+# READY=1 is sent when the first configuration has been applied (settings read, instance started or deliberately
+# stopped), not when the bus name is acquired; a daemon that never gets there is restarted after this timeout.
+TimeoutStartSec=60
+# Both paths are quoted: an install prefix with a space must not split them.
+ExecStart="@CMAKE_INSTALL_FULL_BINDIR@/nst-gateway-openbmc" "@NST_OPENBMC_SYSCONF_FILE@"
+# A configuration or bus error at start, a lost bus connection and a worker that does not stop in time all exit 1;
+# always restart, so no exit path leaves the BMC without a gateway (systemctl stop is not a restart case).
+Restart=always
+RestartSec=2
+WatchdogSec=30
+# The daemon waits at most 2 s for its worker on SIGTERM and then exits by itself; this is the backstop for a hang
+# in the bus close, not the normal stop time (which is well under a second).
+TimeoutStopSec=10
+# bundle_dir (default /run/nst) is the only path the daemon writes. A
+# bundle_dir outside the runtime directory needs a ReadWritePaths= line.
+RuntimeDirectory=nst
+RuntimeDirectoryMode=0755
+# Hardening: the daemon needs the system bus (AF_UNIX), UDP/TCP ingress and
+# QUIC egress (AF_INET, AF_INET6) and interface enumeration (AF_NETLINK); it
+# binds ports above 1024 and needs no capability, no home directories and no
+# writable /. It still runs as root because the installed bus policy grants
+# ownership of the bus name to root; a dedicated user is a follow-up together
+# with the policy change. This set is not yet verified on a BMC image.
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+LockPersonality=yes
+SystemCallArchitectures=native
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+# The daemon owns the bus name named by dbus_busname in gateway.conf; the
+# policy installed under dbus-1/system.d grants ownership of the default name
+# only. Another dbus_busname needs its own policy file.
+
+[Install]
+WantedBy=multi-user.target

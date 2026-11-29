@@ -1,0 +1,51 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+# =============================================================================
+# libnst QA E2E defaults (scripts/qa/e2e/*.sh, loaded by common.sh via yq)
+# =============================================================================
+#
+# Precedence: if an environment variable by the same name is already set, that
+# value is used; otherwise the value from this file is used.
+#
+# Point scripts at another file: export NST_QA_CONFIG=/path/to/overrides.yaml
+
+# -----------------------------------------------------------------------------
+# Network: UDP port shared by nstener (listener) and nstigator (sender) on
+# loopback. Chosen to avoid 9091/9092 (edge, api_demo), 19091 (README example),
+# and ~19119–19131 (unit/fuzz tests).
+# -----------------------------------------------------------------------------
+nstigator_port: 29437
+
+# -----------------------------------------------------------------------------
+# test_throughput.sh — minimum acceptable receive rate per burst case.
+# nstigator runs six fixed scenarios (throughput --case 1..6): three
+# metadata-heavy bursts (extra DispatchManifest during the loop) and three
+# payload-only bursts; nstener --summary measures wall-clock datagrams/s each.
+# -----------------------------------------------------------------------------
+nst_min_datagrams_per_sec: 1000
+nst_nstener_drain_seconds: 0.1
+
+# -----------------------------------------------------------------------------
+# test_loss.sh — number of payload dispatches; expected nstener total datagrams
+# is 1 (manifest) + nst_loss_count at up to 1000 dispatches/s on loopback.
+# -----------------------------------------------------------------------------
+nst_loss_count: 12000
+
+# -----------------------------------------------------------------------------
+# test_latency.sh — how many timed samples to pair (latency_send vs latency_recv);
+# nst_max_latency_ns is the fail threshold on max |recv_ns − send_ns| per sample.
+# -----------------------------------------------------------------------------
+nst_latency_count: 12000
+nst_max_latency_ns: 20000000
+
+# -----------------------------------------------------------------------------
+# test_soak.sh — run soak for nst_soak_seconds at roughly nst_soak_rate
+# dispatches per second; nst_soak_manifest_every inserts extra DispatchManifest
+# during the loop (metadata ~2k + payloads >10k with defaults below).
+# nst_soak_max_rss_kb reserved for future RSS checks (0 off).
+# -----------------------------------------------------------------------------
+nst_soak_seconds: 13
+nst_soak_rate: 1000
+nst_soak_manifest_every: 6
+nst_soak_max_rss_kb: 0
