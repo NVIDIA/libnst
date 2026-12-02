@@ -172,7 +172,7 @@ bool ActuationRouter::Completed(const HostKey &key, const uint8_t *data, uint16_
     {
         _requests.erase(request);
         if(current)
-            _send(PAYLOAD_TYPE_ACTUATION_RESPONSE_V1, data, size);
+            _send(_upstreamGeneration, PAYLOAD_TYPE_ACTUATION_RESPONSE_V1, data, size);
         return current;
     }
     // A part's statuses follow its own knob order; a host that miscounts them failed the whole part
@@ -285,10 +285,10 @@ void ActuationRouter::Forward(uint8_t *data, uint16_t size)
 }
 
 
-void ActuationRouter::ReplayAnnouncements(bool ready)
+void ActuationRouter::ReplayAnnouncements(uint64_t generation, bool ready)
 {
     std::scoped_lock lock(_mutex);
-    ++_upstreamGeneration;
+    _upstreamGeneration = generation;
     if(!ready)
         return;
     for(const auto &[key, host] : _hosts)
@@ -320,7 +320,7 @@ void ActuationRouter::ReplayAnnouncements(bool ready)
             continue;
         _builder.Finish(wire::CreateActuationAnnouncementDirect(_builder, &knobs));
         // Fits a payload: the replay is a subset of an announcement that arrived as one
-        _send(PAYLOAD_TYPE_ACTUATION_ANNOUNCEMENT_V1, _builder.GetBufferPointer(), static_cast<uint16_t>(_builder.GetSize()));
+        _send(_upstreamGeneration, PAYLOAD_TYPE_ACTUATION_ANNOUNCEMENT_V1, _builder.GetBufferPointer(), static_cast<uint16_t>(_builder.GetSize()));
     }
 }
 
@@ -435,7 +435,7 @@ void ActuationRouter::Respond(uint64_t request_id, const std::vector<uint8_t> &s
     _builder.Clear();
     _builder.Finish(wire::CreateActuationResponseDirect(_builder, request_id, ok ? wire::ActuationStatusCode_Ok : wire::ActuationStatusCode_Failed, &statuses));
     // Fits a payload: one status byte per knob of a request that arrived as one
-    _send(PAYLOAD_TYPE_ACTUATION_RESPONSE_V1, _builder.GetBufferPointer(), static_cast<uint16_t>(_builder.GetSize()));
+    _send(_upstreamGeneration, PAYLOAD_TYPE_ACTUATION_RESPONSE_V1, _builder.GetBufferPointer(), static_cast<uint16_t>(_builder.GetSize()));
 }
 
 }

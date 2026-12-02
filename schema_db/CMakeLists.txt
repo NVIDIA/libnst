@@ -10,6 +10,7 @@ endif()
 set(NST_SCHEMA_DB_BINARY_DIR "${CMAKE_CURRENT_SOURCE_DIR}" PARENT_SCOPE)
 
 install(FILES ${_binaries} DESTINATION "${CMAKE_INSTALL_DATADIR}/libnst" COMPONENT libnst)
-if(NST_ENABLE_TESTS)
-    install(FILES ${_binaries} DESTINATION "${CMAKE_INSTALL_DATADIR}/libnst" COMPONENT libnst_qa)
-endif()
+# The QA scripts ship whether or not unit tests are built; the authored JSON gives
+# scripts/qa/e2e/test_schema_db.sh its expected sensor IDs and types.
+list(TRANSFORM _binaries REPLACE "\\.bin$" ".json" OUTPUT_VARIABLE _sources)
+install(FILES ${_binaries} ${_sources} DESTINATION "${CMAKE_INSTALL_DATADIR}/libnst" COMPONENT libnst_qa)

@@ -116,8 +116,7 @@ bool parse_truststore_reply(sd_bus_message *reply, const Config &config, std::ve
 }
 
 
-// FNV-1a, 64 bit: names the bundle by its content; not a security property.
-static std::string content_hash(const std::string &text)
+std::string content_hash(const std::string &text)
 {
     uint64_t h = 1469598103934665603ULL;
     for(const unsigned char c : text)
@@ -133,15 +132,18 @@ static std::string content_hash(const std::string &text)
 
 // read(2) rather than a stream: a filebuf turns a read error into end of file, so a failed read would look like a
 // short file. O_NONBLOCK: a FIFO planted under the bundle name must not block the event loop in open().
-static bool read_file(const std::string &path, std::string &text)
+bool read_file(const std::string &path, std::string &text)
 {
     const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK);
     if(fd < 0)
         return false;
     struct stat st = {};
-    if(::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode))
+    const bool stated = ::fstat(fd, &st) == 0;
+    if(!stated || !S_ISREG(st.st_mode))
     {
+        const int err = stated ? EINVAL : errno;
         ::close(fd);
+        errno = err;
         return false;
     }
     std::string all;
@@ -155,7 +157,9 @@ static bool read_file(const std::string &path, std::string &text)
             break;
         else if(errno != EINTR)
         {
+            const int err = errno;
             ::close(fd);
+            errno = err;
             return false;
         }
     }
@@ -266,6 +270,12 @@ TrustBundle write_trust_bundle(std::vector<TrustCertificate> certificates, const
 }
 
 
+void prune_trust_bundles(const Config &config, const std::string &current)
+{
+    remove_stale(config.bundle_dir, current, {});
+}
+
+
 TrustDecision decide_trust(std::vector<TrustCertificate> certificates, const std::string &read_error, const Config &config, const std::string &bundle, std::vector<std::string> bundles_in_use,
     bool runner_idle)
 {
@@ -286,6 +296,10 @@ TrustDecision decide_trust(std::vector<TrustCertificate> certificates, const std
         d.reason = "Truststore " + config.truststore_busname + " " + config.truststore_path + " unavailable: " + read_error;
         return d;
     }
+    // Without a certificate the current bundle is not used again: libnst reads it only when an instance starts, so
+    // with the runner idle nothing reads it any more and its file goes now (an empty store is not read again).
+    if(certificates.empty() && runner_idle)
+        d.bundles_in_use.clear();
     TrustBundle b = write_trust_bundle(std::move(certificates), config, d.bundles_in_use);
     if(!b.error.empty())
     {

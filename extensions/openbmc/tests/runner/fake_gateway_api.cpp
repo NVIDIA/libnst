@@ -32,6 +32,7 @@ struct FakeState
     std::string tcp_input;
     std::string udp_host;
     std::string ca_path;
+    std::string client_certificate_path;
     uint16_t udp_port = 0;
     int quic_mode = -1;
 };
@@ -87,6 +88,7 @@ void reset()
     state().tcp_input.clear();
     state().udp_host.clear();
     state().ca_path.clear();
+    state().client_certificate_path.clear();
     state().udp_port = 0;
     state().quic_mode = -1;
 }
@@ -148,6 +150,11 @@ std::string last_ca_path()
 {
     std::scoped_lock lock(state().mutex);
     return state().ca_path;
+}
+std::string last_client_certificate_path()
+{
+    std::scoped_lock lock(state().mutex);
+    return state().client_certificate_path;
 }
 int last_quic_mode()
 {
@@ -226,11 +233,12 @@ extern "C"
     {
         return take("set_system_uuid");
     }
-    nst_gateway_status_t nst_gateway_set_quic_tls(nst_gateway_t *, char const *ca, char const *, char const *, char const *)
+    nst_gateway_status_t nst_gateway_set_quic_tls(nst_gateway_t *, char const *ca, char const *client_certificate, char const *, char const *)
     {
         {
             std::scoped_lock lock(state().mutex);
             state().ca_path = ca ? ca : "";
+            state().client_certificate_path = client_certificate ? client_certificate : "";
         }
         return take("set_quic_tls");
     }

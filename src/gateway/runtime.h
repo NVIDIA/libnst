@@ -18,6 +18,7 @@
 #include "manifest_cache.h"
 #include "network_transport.h"
 #include "network_transport_tcp.h"
+#include "network_transport_udp.h"
 #ifdef NST_ENABLE_STATISTICS
 #include "statistics.h"
 #endif
@@ -46,11 +47,13 @@ struct InputConfig
 {
     Endpoint endpoint;
     InputTransport transport = InputTransport::UDP;
-    TcpOptions tcp; ///< TCP inputs only; not part of input identity
+    TcpOptions tcp;                             ///< TCP inputs only; not part of input identity
+    network::Role role = network::Role::LISTEN; ///< only TCP inputs connect
+    UdpOptions udp;                             ///< UDP inputs only; a zero buffer size uses Config::udp_receive_buffer_size
 
     friend bool operator==(const InputConfig &lhs, const InputConfig &rhs)
     {
-        return lhs.transport == rhs.transport && lhs.endpoint == rhs.endpoint;
+        return lhs.transport == rhs.transport && lhs.role == rhs.role && lhs.endpoint == rhs.endpoint;
     }
 };
 
@@ -71,6 +74,7 @@ struct QuicTlsConfig
 struct OutputConfig
 {
     OutputTransport transport = OutputTransport::UDP;
+    network::Role role = network::Role::CONNECT; ///< only a QUIC output listens
     Endpoint endpoint;
     QuicTlsConfig quic_tls;
     QuicMode quic_mode = QuicMode::STREAM;
@@ -127,7 +131,7 @@ private:
     void Debug(const std::string &message) noexcept;
     void CreateOutput();
     void CreateInputs();
-    void OutputReady(bool ready);
+    void OutputReady(uint64_t generation, bool ready);
     const char *SendCachedManifest(); ///< null once sent, otherwise why it was not
     NetworkHandlers InputHandlers(Input &input);
     void ReceivePayload(Input &input, const NetworkPeer &peer, uint32_t iana_id, uint32_t payload_type_id, const uint8_t *data, uint16_t size);

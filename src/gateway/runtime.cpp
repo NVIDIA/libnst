@@ -44,7 +44,7 @@ struct Runtime::Input
 
 Runtime::Runtime(Config runtime_config)
     : _config(std::move(runtime_config))
-    , _actuation([this](uint32_t payload_type_id, const uint8_t *data, uint16_t size) { _output->Send(IANA_NVIDIA_ID, payload_type_id, data, size, "actuation"); },
+    , _actuation([this](uint64_t generation, uint32_t payload_type_id, const uint8_t *data, uint16_t size) { _output->Send(IANA_NVIDIA_ID, payload_type_id, data, size, "actuation", generation); },
           _config.log ? [this](const std::string &message) { Debug(message); } : ActuationRouter::DebugCallback())
 {
     CreateOutput();
@@ -104,19 +104,20 @@ void Runtime::CreateOutput()
             RecordFailure(std::move(failure));
             Stop();
         },
-        [this](uint8_t *data, uint16_t size) { _actuation.Forward(data, size); }, [this](bool ready) { OutputReady(ready); });
+        [this](uint8_t *data, uint16_t size) { _actuation.Forward(data, size); }, [this](uint64_t generation, bool ready) { OutputReady(generation, ready); });
 }
 
 // Producers send their manifest when they start streaming and then only periodically, so a peer that connects
-// later would read values it cannot name until the next one; the cache stands in for it on every (re)connect.
-void Runtime::OutputReady(bool ready)
+// later would read values it cannot name until the next one; the cache stands in for it on every (re)connect,
+// and whenever a listening output's upstream changes.
+void Runtime::OutputReady(uint64_t generation, bool ready)
 {
     if(ready)
     {
         if(const char *reason = SendCachedManifest(); reason != nullptr && _config.log)
             Debug(std::string("cached manifest not sent on connect: ") + reason);
     }
-    _actuation.ReplayAnnouncements(ready);
+    _actuation.ReplayAnnouncements(generation, ready);
 }
 
 void Runtime::CreateInputs()
@@ -130,22 +131,31 @@ void Runtime::CreateInputs()
         input->description = network::format_endpoint(configuration.endpoint.host, configuration.endpoint.port);
         if(tcp)
         {
-            TcpEndpoint endpoint{ network::Role::LISTEN, configuration.endpoint, configuration.tcp };
+            TcpEndpoint endpoint{ configuration.role, configuration.endpoint, configuration.tcp };
             input->transport = std::make_unique<NetworkTransportTCP>(std::move(endpoint), InputHandlers(*input));
             // Forwarded actuation requests may use a whole payload
             input->transport->SetPacketSize(FRAMING_SIZE + MAXIMUM_PAYLOAD_SIZE);
         }
         else
         {
-            const UdpOptions options{ _config.udp_receive_buffer_size };
-            input->transport = std::make_unique<NetworkTransportUDP>(UdpEndpoint{ network::Role::LISTEN, configuration.endpoint, options }, InputHandlers(*input));
+            UdpOptions options = configuration.udp;
+            if(options.receive_buffer_size == 0)
+                options.receive_buffer_size = _config.udp_receive_buffer_size;
+            input->transport = std::make_unique<NetworkTransportUDP>(UdpEndpoint{ configuration.role, configuration.endpoint, options }, InputHandlers(*input));
         }
 
-        for(const network::BoundAddress &bound : input->transport->Bound())
+        const std::vector<network::BoundAddress> bound_addresses = input->transport->Bound();
+        for(const network::BoundAddress &bound : bound_addresses)
         {
             if(_config.log)
                 Debug(std::string(tcp ? "TCP" : "UDP") + " input " + input->description + " bound to " + network::format_endpoint(bound.endpoint.host, bound.endpoint.port));
             _boundInputs.push_back(BoundInputInfo{ bound.endpoint, config_index, bound.address_family, configuration.transport });
+        }
+        if(configuration.role == network::Role::CONNECT && _config.log)
+            Debug("TCP input " + input->description + " connects to its peer");
+        // A connect-role input binds nothing, yet its I/O thread still delivers on socket index 0
+        for(size_t slot = 0; slot < std::max<size_t>(bound_addresses.size(), 1); ++slot)
+        {
             input->aggregators.push_back(_config.system_uuid ? std::make_unique<Aggregator>(*_config.system_uuid) : nullptr);
             input->payloads.emplace_back((MAXIMUM_PAYLOAD_SIZE + sizeof(uint64_t) - 1) / sizeof(uint64_t));
         }
@@ -180,7 +190,7 @@ void Runtime::ReceivePayload(Input &input, const NetworkPeer &peer, uint32_t ian
 {
     auto *payload = reinterpret_cast<uint8_t *>(input.payloads[peer.socket_index].data());
     std::memcpy(payload, data, size);
-    // Actuation hosts use TCP inputs, whose connection ids start at 1
+    // Actuation hosts use TCP inputs in either role, whose connection ids start at 1
     if(iana_id == IANA_NVIDIA_ID && peer.connection != 0)
     {
         if(payload_type_id == PAYLOAD_TYPE_ACTUATION_ANNOUNCEMENT_V1)
@@ -204,7 +214,7 @@ void Runtime::ProcessPayload(uint32_t iana_id, uint32_t payload_type_id, const u
     // A manifest is cached and forwarded under the dispatch lock, so a replay that took its snapshot earlier cannot
     // send the older description after this one.
     std::unique_lock<std::mutex> manifest_lock;
-    if(iana_id == IANA_NVIDIA_ID && payload_type_id == PAYLOAD_TYPE_SENSOR_MANIFEST_V1)
+    if(iana_id == IANA_OCP_ID && payload_type_id == PAYLOAD_TYPE_SENSOR_MANIFEST_V1)
         manifest_lock = std::unique_lock(_dispatchMutex);
     if(const char *reason = _manifestCache.Observe(iana_id, payload_type_id, data, size); reason != nullptr && _config.log)
         Debug("input " + input_description + " did not cache manifest: " + reason);
@@ -339,7 +349,7 @@ const char *Runtime::SendCachedManifest()
         }
         if(best_end == begin)
             return "single cached sensor manifest exceeds output payload size";
-        const auto result = _output->Send(IANA_NVIDIA_ID, PAYLOAD_TYPE_SENSOR_MANIFEST_V1, best_payload->data(), static_cast<uint16_t>(best_payload->size()), "cached manifest");
+        const auto result = _output->Send(IANA_OCP_ID, PAYLOAD_TYPE_SENSOR_MANIFEST_V1, best_payload->data(), static_cast<uint16_t>(best_payload->size()), "cached manifest");
         if(result == Output::SendResult::TOO_LARGE)
         {
             fallback_limit = std::min(_output->MaxPayloadSize(), best_payload->size() - 1);

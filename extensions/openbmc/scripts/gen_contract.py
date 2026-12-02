@@ -38,9 +38,20 @@ def header(c):
     out.append(f'inline constexpr char kSettingsInterface[] = "{s["interface"]}";')
     out.append(f'inline constexpr char kSettingsDefaultPath[] = "{s["default_path"]}";')
     out.append(f'inline constexpr char kSettingsDefaultBusname[] = "{s["default_busname"]}";')
+    out.append("/** Property names of the settings objects, each once. */")
     out.append("namespace setting {")
-    for p in s["properties"]:
+    seen = []
+    for p in [q for o in s["objects"] for q in o["properties"]]:
+        if p["name"] in seen:
+            continue
+        seen.append(p["name"])
         out.append(f'inline constexpr char {ident(p["name"])}[] = "{p["name"]}";')
+    out.append("}")
+    out.append("/** The channel objects hang under the root path and interface (settings_path, settings_interface) with these suffixes. */")
+    out.append("namespace settings_object {")
+    for o in s["objects"]:
+        out.append(f'inline constexpr char k{o["name"].capitalize()}PathSuffix[] = "{o["path_suffix"]}";')
+        out.append(f'inline constexpr char k{o["name"].capitalize()}InterfaceSuffix[] = "{o["interface_suffix"]}";')
     out.append("}")
     t = c["truststore"]
     out.append(f'inline constexpr char kTruststoreDefaultBusname[] = "{t["default_busname"]}";')
@@ -85,7 +96,11 @@ def readme_blocks(c):
                                       m["connected"] if isinstance(m["connected"], str) else ("true" if m["connected"] else "false")]
                                      for m in c["state_mapping"]],
                                     ["runner state (journal)", "condition", "Participant State", "Reason", "Connected"])
-    b["settings"] = table([[f'`{p["name"]}`', f'`{p["signature"]}`', p["meaning"]] for p in c["settings"]["properties"]], ["property", "type", "meaning"])
+    rows = []
+    for o in c["settings"]["objects"]:
+        for p in o["properties"]:
+            rows.append([f'`<settings_path>{o["path_suffix"]}` `<settings_interface>{o["interface_suffix"]}` ({o["hosted"]})', f'`{p["name"]}`', f'`{p["signature"]}`', p["meaning"]])
+    b["settings"] = table(rows, ["object", "property", "type", "meaning"])
     b["config"] = table([[f'`{k["key"]}`', f'`{k["default"]}`' if k["default"] else "(empty)", k["meaning"]] for k in c["config"]],
                         ["key", "default", "meaning"])
     b["retired_config"] = table([[f'`{k["key"]}`', k["retired_in"], k["meaning"]] for k in c.get("retired_config", [])],

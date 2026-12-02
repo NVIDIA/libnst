@@ -104,7 +104,8 @@ public:
     /** True when the library reports an established collector connection; false without statistics (library ask). */
     bool egress_connected() const;
 
-    /** Readable after every state change made by the worker. Call on_wake() then. */
+    /** Readable after every state change made by the worker and after every command it completes, the latter
+     *  written once completed_sequence() includes that command. Call on_wake() then. */
     int wake_fd() const
     {
         return _wake_fd;

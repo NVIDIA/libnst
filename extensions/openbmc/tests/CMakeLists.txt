@@ -23,6 +23,7 @@ add_test(NAME openbmc_extension_contract_readme
 if(TARGET Catch2::Catch2WithMain)
     # ---- inputs ---------------------------------------------------------
     add_executable(nst_ext_inputs_test
+        inputs/client_identity_test.cpp
         inputs/config_file_test.cpp
         inputs/desired_state_test.cpp
         inputs/settings_source_test.cpp

@@ -89,7 +89,7 @@ flatbuffers::Offset<flatbuffers::String> create_string(flatbuffers::FlatBufferBu
 
 const char *ManifestCache::Observe(uint32_t iana_id, uint32_t payload_type_id, const uint8_t *data, uint16_t size)
 {
-    if(iana_id != IANA_NVIDIA_ID || payload_type_id != PAYLOAD_TYPE_SENSOR_MANIFEST_V1)
+    if(iana_id != IANA_OCP_ID || payload_type_id != PAYLOAD_TYPE_SENSOR_MANIFEST_V1)
         return nullptr;
 
     std::vector<IncomingSensor> updates;

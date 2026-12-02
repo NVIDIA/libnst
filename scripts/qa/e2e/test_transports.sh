@@ -7,94 +7,39 @@ SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 # shellcheck source=/dev/null
 source "${SCRIPT_DIR}/common.sh"
 
-logDir=$(mktemp -d)
+e2e_init transports
 receiverPid=""
 senderPid=""
 
-# Reap both tools even when a check fails; timeout bounds their lifetimes.
-cleanup() {
-  if [[ -n "${senderPid}" ]]; then
-    kill -TERM "${senderPid}" 2>/dev/null || true
-    wait "${senderPid}" 2>/dev/null || true
-  fi
-  stop_nstener "${receiverPid}"
-  rm -rf "${logDir}"
-}
-trap cleanup EXIT
-
-# Include both process logs when a transport assertion fails.
-die() {
-  fail "FAIL: transports: $*"
-  cat "${logDir}/receiver.log" "${logDir}/sender.log" 2>/dev/null || true
-  exit 1
-}
-
-# Bound readiness and delivery waits instead of assuming a fixed startup delay.
-wait_for_message() {
-  local logFile="$1" message="$2" processPid="$3"
-  for ((attempt = 0; attempt < 100; ++attempt)); do
-    if grep -qF "${message}" "${logFile}"; then
-      return 0
-    fi
-    if ! kill -0 "${processPid}" 2>/dev/null; then
-      break
-    fi
-    sleep 0.05
-  done
-  die "missing '${message}' in ${logFile}"
-}
-
 # Use the same exclusive QA port as the existing sequential E2E scripts.
 start_receiver() {
-  # Clear the previous run before the background child can race readiness checks.
-  : >"${logDir}/receiver.log"
-  timeout --preserve-status --signal=INT --kill-after=2s 20s \
-    "${NSTENER}" --host 127.0.0.1 --port "${NSTIGATOR_PORT}" \
-    --transport "$1" --summary --print-timestamps >"${logDir}/receiver.log" 2>&1 &
-  receiverPid=$!
-  wait_for_message "${logDir}/receiver.log" "nstener listening" "${receiverPid}"
+  local transport="$1"
+  shift
+  start_nstener_bg receiver --host "${RECEIVER_HOST:-127.0.0.1}" --port "${NSTIGATOR_PORT}" \
+    --transport "${transport}" --summary --print-timestamps "$@"
+  receiverPid=${LAST_PID}
+  return 0
 }
 
 # Require a clean receiver exit after the expected payloads have arrived.
 stop_receiver() {
-  local status=0
-  kill -INT "${receiverPid}"
-  wait "${receiverPid}" || status=$?
+  stop_bg "${receiverPid}"
   receiverPid=""
-  if [[ "${status}" -ne 0 ]]; then
-    die "receiver exited ${status}, expected 0"
-  fi
+  return 0
 }
 
 # Keep hung senders bounded while allowing seven-second manifest-refresh runs.
 start_sender() {
-  timeout --kill-after=2s 15s "${NSTIGATOR}" "$@" \
-    --host 127.0.0.1 --port "${NSTIGATOR_PORT}" >"${logDir}/sender.log" 2>&1 &
-  senderPid=$!
+  start_bg sender 15 "${NSTIGATOR}" "$@" --host "${RECEIVER_HOST:-127.0.0.1}" --port "${NSTIGATOR_PORT}"
+  senderPid=${LAST_PID}
+  return 0
 }
 
 # Require the exact exit code, including the expected disconnect failure.
 wait_for_sender() {
-  local status=0
-  wait "${senderPid}" || status=$?
+  wait_bg "${senderPid}" "$1"
   senderPid=""
-  if [[ "${status}" -ne "$1" ]]; then
-    die "sender exited ${status}, expected $1"
-  fi
-}
-
-# Read the publisher's dispatch totals after it exits successfully.
-sender_counter() {
-  sed -n "s/^$1=//p" "${logDir}/sender.log"
-}
-
-# Check summary fields after the receiver has drained and stopped.
-expect_summary() {
-  local actual
-  actual=$(get_summary_int "$1" "${logDir}/receiver.log")
-  if [[ "${actual}" != "$2" ]]; then
-    die "$1: expected $2, got '${actual}'"
-  fi
+  return 0
 }
 
 # Preserve the five-payload delivery checks for both transports.
@@ -102,13 +47,13 @@ for transport in udp tcp; do
   start_receiver "${transport}"
   start_sender burst --transport "${transport}" --count 5
   wait_for_sender 0
-  wait_for_message "${logDir}/receiver.log" "latency_recv seq=4 " "${receiverPid}"
+  wait_for_message receiver "latency_recv seq=4 " "${receiverPid}"
   stop_receiver
-  expect_summary "total payloads" 6
-  expect_summary "sensor payloads" 1
-  expect_summary "timeseries payloads" 5
-  expect_summary "invalid payloads" 0
-  expect_summary "invalid datagrams" 0
+  expect_summary receiver "total payloads" 6
+  expect_summary receiver "sensor payloads" 1
+  expect_summary receiver "timeseries payloads" 5
+  expect_summary receiver "invalid payloads" 0
+  expect_summary receiver "invalid datagrams" 0
   pass "PASS: ${transport} delivers one manifest and five payloads"
 done
 
@@ -117,18 +62,18 @@ for mode in burst soak; do
   start_receiver tcp
   start_sender "${mode}" --transport tcp --count 7 --seconds 7 --rate 1
   wait_for_sender 0
-  dispatches=$(sender_counter nstigator_payload_dispatches)
-  manifests=$(sender_counter nstigator_metadata_datagrams)
+  dispatches=$(counter_of sender nstigator_payload_dispatches)
+  manifests=$(counter_of sender nstigator_metadata_datagrams)
   if [[ ! "${dispatches}" =~ ^[1-9][0-9]*$ || ! "${manifests}" =~ ^[0-9]+$ ]] || ((manifests < 2)); then
     die "${mode} did not report payloads and periodic manifests"
   fi
-  wait_for_message "${logDir}/receiver.log" "latency_recv seq=$((dispatches - 1)) " "${receiverPid}"
+  wait_for_message receiver "latency_recv seq=$((dispatches - 1)) " "${receiverPid}"
   stop_receiver
-  expect_summary "sensor payloads" "${manifests}"
-  expect_summary "timeseries payloads" "${dispatches}"
-  expect_summary "total payloads" "$(sender_counter nstigator_expected_total_datagrams)"
-  expect_summary "invalid datagrams" 0
-  expect_summary "invalid payloads" 0
+  expect_summary receiver "sensor payloads" "${manifests}"
+  expect_summary receiver "timeseries payloads" "${dispatches}"
+  expect_summary receiver "total payloads" "$(counter_of sender nstigator_expected_total_datagrams)"
+  expect_summary receiver "invalid datagrams" 0
+  expect_summary receiver "invalid payloads" 0
   pass "PASS: TCP ${mode} refreshes manifests"
 done
 
@@ -136,11 +81,11 @@ done
 for mode in burst soak; do
   start_receiver tcp
   start_sender "${mode}" --transport tcp --count 300 --seconds 60 --rate 5
-  wait_for_message "${logDir}/receiver.log" "latency_recv seq=0 " "${receiverPid}"
+  wait_for_message receiver "latency_recv seq=0 " "${receiverPid}"
   stop_receiver
   wait_for_sender 2
-  if ! grep -qF "error: telemetry dispatch failed" "${logDir}/sender.log" || \
-    grep -qF "nstigator_expected_total_datagrams=" "${logDir}/sender.log"; then
+  if ! grep -qF "error: telemetry dispatch failed" "$(log_of sender)" || \
+    grep -qF "nstigator_expected_total_datagrams=" "$(log_of sender)"; then
     die "${mode} did not report a failed TCP dispatch"
   fi
   pass "PASS: TCP ${mode} fails after receiver disconnect"
@@ -169,3 +114,64 @@ for producerFd in "${producerFds[@]}"; do
 done
 stop_receiver
 pass "PASS: nstener keeps existing TCP producers connected"
+
+# Startup order must not matter: a TCP publisher started first connects once the listener appears.
+start_sender burst --transport tcp --count 5
+sleep 1
+start_receiver tcp
+wait_for_sender 0
+wait_for_message receiver "latency_recv seq=4 " "${receiverPid}"
+stop_receiver
+expect_summary receiver "total payloads" 6
+expect_summary receiver "timeseries payloads" 5
+pass "PASS: a TCP publisher started before its listener delivers once it appears"
+
+# A dropped TCP peer is re-established: telemetry fails while the receiver is away and resumes after it returns.
+start_receiver tcp
+start_sender soak --transport tcp --seconds 9 --rate 20 --continue-on-failure
+wait_for_message receiver "latency_recv seq=5 " "${receiverPid}"
+stop_receiver
+sleep 1
+start_nstener_bg returned --host 127.0.0.1 --port "${NSTIGATOR_PORT}" --transport tcp --summary --print-timestamps
+returnedPid=${LAST_PID}
+wait_for_sender 0
+failed=$(counter_of sender nstigator_failed_dispatches)
+if ! [[ "${failed}" =~ ^[0-9]+$ ]] || ((failed < 1)); then
+  die "expected failed dispatches while the receiver was away, got '${failed}'"
+fi
+drain_and_stop "${returnedPid}"
+# The periodic TCP manifest refresh names the sensor again on the new connection.
+expect_summary_at_least returned "sensor payloads" 1
+expect_summary_at_least returned "timeseries payloads" 1
+expect_summary returned "invalid payloads" 0
+pass "PASS: TCP reconnects after the receiver restarts and telemetry resumes"
+
+# IPv6 loopback for both transports.
+if have_ipv6_loopback; then
+  for transport in udp tcp; do
+    RECEIVER_HOST=::1 start_receiver "${transport}"
+    RECEIVER_HOST=::1 start_sender burst --transport "${transport}" --count 5
+    wait_for_sender 0
+    wait_for_message receiver "latency_recv seq=4 " "${receiverPid}"
+    stop_receiver
+    expect_summary receiver "total payloads" 6
+    expect_summary receiver "invalid payloads" 0
+    pass "PASS: ${transport} delivers over IPv6 loopback"
+  done
+else
+  skip "IPv6 loopback (::1) is not configured"
+fi
+
+# The shared worker batches telemetry by TELEMETRY_INTERVAL_MS and repeats the manifest by MANIFEST_INTERVAL_MS.
+count=50
+start_receiver udp
+start_sender burst --transport udp --count "${count}" --rate 50 --auto-send
+wait_for_sender 0
+stop_receiver
+expect_summary_at_least receiver "sensor payloads" 2
+expect_summary_at_least receiver "timeseries payloads" 2
+batches=$(get_summary_int "timeseries payloads" "$(log_of receiver)")
+((batches < count)) || die "auto-send sent ${batches} timeseries for ${count} values; expected batching"
+expect_lines receiver "latency_recv seq=0 "
+expect_summary receiver "invalid payloads" 0
+pass "PASS: auto-send dispatches batched telemetry and periodic manifests"

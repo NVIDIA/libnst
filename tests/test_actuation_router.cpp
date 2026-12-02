@@ -90,7 +90,7 @@ class GatewayInput
 public:
     explicit GatewayInput(uint16_t port)
         : _router(
-              [this](uint32_t payload_type_id, const uint8_t *data, uint16_t size)
+              [this](uint64_t, uint32_t payload_type_id, const uint8_t *data, uint16_t size)
               {
                   _upstream.Push(payload_type_id, data, size);
     },
@@ -411,7 +411,7 @@ TEST_CASE("Actuation router - answers pending requests of a disconnected host an
     REQUIRE(host->DispatchPayloads());
     REQUIRE(input.Up().Wait(0).body == announcement);
 
-    input.Router().ReplayAnnouncements();
+    input.Router().ReplayAnnouncements(1, true);
     CHECK(input.Up().Wait(1).body == announcement);
 
     // The host answers request 1 only
@@ -433,7 +433,7 @@ TEST_CASE("Actuation router - answers pending requests of a disconnected host an
           == Response{
               2, wire::ActuationStatusCode_Failed, { wire::ActuationStatusCode_NetworkError, wire::ActuationStatusCode_NetworkError }
     });
-    input.Router().ReplayAnnouncements();
+    input.Router().ReplayAnnouncements(2, true);
     input.Forward(RequestBody(3, {
                                      { wire::KnobType_CPUPower, DEVICE_A, CPU_0 }
     }));
@@ -557,8 +557,8 @@ TEST_CASE("Actuation router - bounds pending requests and isolates upstream sess
                                          { wire::KnobType_CPUPower, DEVICE_A, CPU_0 }
         }));
         REQUIRE(peer.WaitPayload(0));
-        input.Router().ReplayAnnouncements(false);
-        input.Router().ReplayAnnouncements();
+        input.Router().ReplayAnnouncements(1, false);
+        input.Router().ReplayAnnouncements(2, true);
         input.Forward(RequestBody(1, {
                                          { wire::KnobType_CPUPower, DEVICE_A, CPU_0 }
         }));
@@ -580,7 +580,7 @@ TEST_CASE("Actuation router - bounds pending requests and isolates upstream sess
         input.Forward(RequestBody(1, {
                                          { wire::KnobType_CPUPower, DEVICE_A, CPU_0 }
         }));
-        input.Router().ReplayAnnouncements(false);
+        input.Router().ReplayAnnouncements(1, false);
         input.Router().RemoveHost(host_key);
         CHECK(input.Up().Count() == 1);
     }
@@ -590,7 +590,7 @@ TEST_CASE("Actuation router - bounds pending requests and isolates upstream sess
 TEST_CASE("Actuation router - replay filters devices taken over by another host", "[actuation][gateway]")
 {
     router_test::Upstream upstream;
-    ActuationRouter router([&](uint32_t payload_type_id, const uint8_t *data, uint16_t size) { upstream.Push(payload_type_id, data, size); }, {});
+    ActuationRouter router([&](uint64_t, uint32_t payload_type_id, const uint8_t *data, uint16_t size) { upstream.Push(payload_type_id, data, size); }, {});
     nst::NetworkTransportTCP transport(
         nst::TcpEndpoint{
             nst::network::Role::LISTEN, nst::network::Endpoint{ "127.0.0.1", 0 },
@@ -614,7 +614,7 @@ TEST_CASE("Actuation router - replay filters devices taken over by another host"
     router.Announce({ 0, 1 }, transport, nst::NetworkPeer(), old.data(), static_cast<uint16_t>(old.size()));
     router.Announce({ 0, 3 }, transport, nst::NetworkPeer(), taken.data(), static_cast<uint16_t>(taken.size()));
     router.Announce({ 0, 2 }, transport, nst::NetworkPeer(), current.data(), static_cast<uint16_t>(current.size()));
-    router.ReplayAnnouncements();
+    router.ReplayAnnouncements(1, true);
     size_t devices = 0;
     for(size_t index = 0; index < 2; ++index)
     {
@@ -739,7 +739,7 @@ TEST_CASE("Actuation router - settles split requests as their hosts answer or le
         }));
         CHECK(ResponseOf(input.Up().Wait(2)) == Response{ 1, wire::ActuationStatusCode_Failed, { wire::ActuationStatusCode_NetworkError } });
         CHECK(host_a->RequestCount() == 1);
-        input.Router().ReplayAnnouncements(false);
+        input.Router().ReplayAnnouncements(1, false);
         const Bytes response = ResponseBody(1);
         CHECK_FALSE(input.Router().Completed(key_a, response.data(), static_cast<uint16_t>(response.size())));
         CHECK_FALSE(input.Router().Completed(key_b, response.data(), static_cast<uint16_t>(response.size())));

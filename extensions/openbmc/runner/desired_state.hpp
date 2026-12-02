@@ -40,16 +40,20 @@ struct Desired
     std::string quic_server_name; // SNI override, empty = host of the URI
     std::string client_cert_file; // optional mutual TLS
     std::string client_key_file;
+    std::string client_identity;  // content hash of the two files: new content recreates the instance, empty = none read
 
-    // Ingress the instance binds. The NST specification (5.1, 9.5, 19) knows
-    // one endpoint and no actuation address, so the TCP actuation ingress is
-    // not a second address and port: it is the telemetry ingress address and
-    // port number over TCP, opened when actuation is true (decision D5-21).
+    // Ingress the instance binds: the settings ingress object's Address and
+    // Port when set, gateway.conf udp_bind and udp_port otherwise. The NST
+    // specification (5.1, 9.5, 19) knows one endpoint and no actuation
+    // address, so the TCP actuation ingress is not a second address and
+    // port: it is the telemetry ingress address and port number over TCP,
+    // opened when actuation is true.
     std::string udp_bind = "0.0.0.0";
     uint16_t udp_port = 10001;
-    bool telemetry = true;   // add the UDP telemetry ingress; false = actuation-only instance (Enabled=false, ActuationEnabled=true)
-    bool actuation = false;  // open the TCP actuation ingress on udp_bind:udp_port
-    uint32_t udp_rcvbuf = 0; // SO_RCVBUF request, 0 = system default
+    std::string ingress_source; // where udp_bind and udp_port came from, for the journal only (not an equality input)
+    bool telemetry = true;      // add the UDP telemetry ingress; false = actuation-only instance (Enabled=false, ActuationEnabled=true)
+    bool actuation = false;     // open the TCP actuation ingress on udp_bind:udp_port
+    uint32_t udp_rcvbuf = 0;    // SO_RCVBUF request, 0 = system default
 
     /** Bind address of the TCP actuation ingress: the telemetry ingress address. Empty when actuation is off. */
     std::string tcp_bind() const
@@ -66,8 +70,8 @@ struct Desired
     friend bool operator==(const Desired &a, const Desired &o)
     {
         return a.run == o.run && a.fault == o.fault && a.egress_uri == o.egress_uri && a.quic_server_name == o.quic_server_name && a.client_cert_file == o.client_cert_file
-            && a.client_key_file == o.client_key_file && a.udp_bind == o.udp_bind && a.udp_port == o.udp_port && a.actuation == o.actuation && a.telemetry == o.telemetry
-            && a.udp_rcvbuf == o.udp_rcvbuf;
+            && a.client_key_file == o.client_key_file && a.client_identity == o.client_identity && a.udp_bind == o.udp_bind && a.udp_port == o.udp_port && a.actuation == o.actuation
+            && a.telemetry == o.telemetry && a.udp_rcvbuf == o.udp_rcvbuf;
     }
     friend bool operator!=(const Desired &a, const Desired &o)
     {

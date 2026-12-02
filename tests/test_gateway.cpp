@@ -40,6 +40,7 @@
 #include "cli.h"
 #include "manifest_cache.h"
 #include "network_transport.h"
+#include "nst_api.h"
 #include "nst_defs.h"
 #include "nst_gateway.h"
 #include "output.h"
@@ -452,7 +453,7 @@ nst::gateway::Config RuntimeConfig(const nst::gateway::Endpoint &output, std::ve
     nst::gateway::Config config;
     config.output.endpoint = output;
     for(auto &input : inputs)
-        config.inputs.push_back({ std::move(input), nst::gateway::InputTransport::UDP, nst::TcpOptions{} });
+        config.inputs.push_back(nst::gateway::InputConfig{ std::move(input), nst::gateway::InputTransport::UDP, nst::TcpOptions{}, nst::network::Role::LISTEN, nst::UdpOptions{} });
     if(debug)
         config.log = [](const std::string &message) { std::cerr << "gateway debug: " << message << '\n'; };
     return config;
@@ -682,7 +683,7 @@ const protocol::SensorManifest *VerifiedManifest(const std::vector<uint8_t> &pac
     CHECK(std::memcmp(packet.data(), &container, sizeof(container)) == 0);
     nst::PayloadHeader header{};
     std::memcpy(&header, packet.data() + sizeof(container), sizeof(header));
-    REQUIRE(header.iana_id == nst::IANA_NVIDIA_ID);
+    REQUIRE(header.iana_id == nst::IANA_OCP_ID);
     REQUIRE(header.payload_type_id == nst::PAYLOAD_TYPE_SENSOR_MANIFEST_V1);
     REQUIRE(header.payload_size == packet.size() - sizeof(container) - sizeof(header));
     // The caller must keep packet alive; verify the original payload in place.
@@ -849,7 +850,7 @@ TEST_CASE("Gateway - parses system UUID bytes and rejects malformed UUID options
     REQUIRE(parsed.config.system_uuid);
     CHECK(*parsed.config.system_uuid == std::array<uint8_t, 16>{ 0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff });
 #ifndef NST_DISABLE_QUIC
-    CHECK_FALSE(parsed.config.quic_tls_configured);
+    CHECK(parsed.config.quic_tls_overrides.empty());
 #endif
     CHECK(Parse({ "-o", "udp://127.0.0.1:1", "-i", ":2", "--system-uuid", "00000000-0000-0000-0000-000000000000" }).action == nst::gateway_cli::ParseAction::RUN);
     CHECK_THAT(nst::gateway_cli::usage("gateway"), Catch::Matchers::ContainsSubstring("--system-uuid UUID"));
@@ -1296,9 +1297,9 @@ TEST_CASE("Gateway - parses output, inputs, and debug", "[gateway][config]")
     CHECK(result.config.debug);
 #ifndef NST_DISABLE_QUIC
     CHECK(result.config.output_uri == "quic://collector.example.com:9091");
-    CHECK(result.config.quic_tls_configured);
-    CHECK(result.config.quic_ca_path == "/ca.pem");
-    CHECK(result.config.quic_server_name == "collector.example.com");
+    REQUIRE(result.config.quic_tls_overrides.size() == 2);
+    CHECK(result.config.quic_tls_overrides.at("ca") == "/ca.pem");
+    CHECK(result.config.quic_tls_overrides.at("server_name") == "collector.example.com");
     CHECK_FALSE(result.config.quic_mode);
     CHECK(nst::gateway::OutputConfig{}.quic_mode == nst::gateway::QuicMode::STREAM);
 #else
@@ -1324,6 +1325,11 @@ TEST_CASE("Gateway - parses TCP inputs independently of UDP", "[gateway][config]
     REQUIRE(raw.action == nst::gateway_cli::ParseAction::RUN);
     CHECK(raw.config.inputs[0].uri == "127.0.0.1:9092");
     CHECK(Parse({ "--output", "udp://127.0.0.1:9091", "--tcp-input" }).action == nst::gateway_cli::ParseAction::ERROR);
+    // --input passes any URI through for nst_gateway_add_input_uri
+    const auto uri_inputs = Parse({ "--output", "udp://127.0.0.1:9091", "--input", "tcp://127.0.0.1:9092", "-i", "udp://:9093?listen" });
+    REQUIRE(uri_inputs.action == nst::gateway_cli::ParseAction::RUN);
+    CHECK((uri_inputs.config.inputs[0] == nst::gateway_cli::Endpoint{ "", 0, false, "tcp://127.0.0.1:9092" }));
+    CHECK((uri_inputs.config.inputs[1] == nst::gateway_cli::Endpoint{ "", 0, false, "udp://:9093?listen" }));
     CHECK_THAT(nst::gateway_cli::usage("gateway"), Catch::Matchers::ContainsSubstring("--tcp-input URI"));
 }
 
@@ -1358,6 +1364,8 @@ TEST_CASE("Gateway - applies the receive buffer to every UDP input socket only",
         { "127.0.0.1", 0 },
         nst::gateway::InputTransport::TCP,
         nst::TcpOptions{},
+        nst::network::Role::LISTEN,
+        nst::UdpOptions{},
     });
     config.udp_receive_buffer_size = request;
     nst::gateway::Runtime runtime(std::move(config));
@@ -1548,6 +1556,7 @@ TEST_CASE("Gateway executable reports output URI and QUIC TLS errors", "[gateway
         { { "--output", "udp://127.0.0.1:9091", "--quic-mode", "datagram", "--input", ":10001" },           "QUIC mode cannot be used with a UDP output" },
         { { "--output", "udp://127.0.0.1:9091", "--quic-ca", "ca.pem", "--input", ":10001" },               "cannot be used with a UDP output"           },
         { { "--output", "quic://127.0.0.1:9091", "--quic-client-cert", "client.pem", "--input", ":10001" }, "must be provided together"                  },
+        { { "--output", "quic://:9?listen&cert=c&key=k", "--quic-client-cert", "", "--input", ":10001" },   "must be provided together"                  },
 #else
         // Without QUIC the scheme and the --quic-* options are unknown, like any other unsupported value.
         { { "--output", "quic://127.0.0.1:9091", "--input", ":10001" }, "output URI scheme must be udp" },
@@ -1688,6 +1697,46 @@ TEST_CASE("Gateway output factory rejects unknown transports", "[gateway][networ
 }
 
 #ifndef NST_DISABLE_QUIC
+TEST_CASE("Gateway QUIC output URI sets the role and keeps the settings it omits", "[gateway][config][quic]")
+{
+    nst::gateway::OutputConfig config;
+    config.quic_tls.ca_path = "kept.pem";
+    nst::gateway::apply_quic_output_uri(config, nst::network::parse_uri("quic://:9091?listen&mode=datagram").uri);
+    CHECK(config.transport == nst::gateway::OutputTransport::QUIC);
+    CHECK(config.role == nst::network::Role::LISTEN);
+    CHECK((config.endpoint == nst::gateway::Endpoint{ "", 9091 }));
+    CHECK(config.quic_mode == nst::gateway::QuicMode::DATAGRAM);
+    CHECK(config.quic_tls.ca_path == "kept.pem");
+
+    nst::gateway::apply_quic_output_uri(config, nst::network::parse_uri("quic://collector:9092?cert=c%20d.pem&key=k.pem").uri);
+    CHECK(config.role == nst::network::Role::CONNECT);
+    CHECK((config.endpoint == nst::gateway::Endpoint{ "collector", 9092 }));
+    CHECK(config.quic_mode == nst::gateway::QuicMode::DATAGRAM);
+    CHECK(config.quic_tls.ca_path == "kept.pem");
+    CHECK(config.quic_tls.client_certificate_path == "c d.pem");
+    CHECK(config.quic_tls.client_key_path == "k.pem");
+
+    nst::gateway::apply_quic_output_uri(config, nst::network::parse_uri("quic://:9091?listen&cert=replacement.pem&server_name=localhost").uri);
+    CHECK(config.quic_tls.ca_path == "kept.pem");
+    CHECK(config.quic_tls.client_certificate_path == "replacement.pem");
+    CHECK(config.quic_tls.client_key_path == "k.pem");
+    CHECK(config.quic_tls.server_name == "localhost");
+    CHECK_THROWS_AS(nst::gateway::apply_quic_output_uri(config, nst::network::parse_uri("quic://collector:9092?ca=&cert=").uri), std::invalid_argument);
+    CHECK(config.role == nst::network::Role::LISTEN);
+    CHECK(config.quic_tls.ca_path == "kept.pem");
+    CHECK(config.quic_tls.client_certificate_path == "replacement.pem");
+    nst::gateway::apply_quic_output_uri(config, nst::network::parse_uri("quic://:9091?listen&ca=&server_name=").uri);
+    CHECK(config.quic_tls.ca_path.empty());
+    CHECK(config.quic_tls.server_name.empty());
+    CHECK(config.quic_tls.client_certificate_path == "replacement.pem");
+    CHECK(config.quic_tls.client_key_path == "k.pem");
+
+    // A setter called after the URI overrides it
+    CGatewayPtr gateway = CreateCGateway();
+    REQUIRE(nst_gateway_set_output_uri(gateway.get(), "quic://collector:9092?mode=datagram") == NST_GATEWAY_STATUS_OK);
+    CHECK(nst_gateway_set_quic_mode(gateway.get(), NST_GATEWAY_QUIC_MODE_STREAM) == NST_GATEWAY_STATUS_OK);
+}
+
 TEST_CASE("Gateway C API - validates QUIC mode configuration", "[gateway][c-api][quic]")
 {
     CHECK(nst_gateway_set_quic_mode(nullptr, NST_GATEWAY_QUIC_MODE_STREAM) == NST_GATEWAY_STATUS_INVALID_ARGUMENT);
@@ -1771,15 +1820,32 @@ TEST_CASE("Gateway C API - validates configuration and lifecycle", "[gateway][c-
     CHECK(nst_gateway_set_output_uri(gateway.get(), "udp://127.0.0.1:9091?x=1") == NST_GATEWAY_STATUS_INVALID_ARGUMENT);
     CHECK_THAT(CGatewayLastError(gateway.get()), Catch::Matchers::ContainsSubstring("query"));
     CHECK(nst_gateway_add_tcp_input(gateway.get(), nullptr) == NST_GATEWAY_STATUS_INVALID_ARGUMENT);
-    for(const char *uri : { "", "127.0.0.1:1", "udp://:1?listen", "tcp://:0?listen", "tcp://127.0.0.1:1", "tcp://:1", "tcp://:1?listen&connect_timeout_ms=5", "tcp://:1?listen&max_frame_size=65536",
-            "tcp://:1?listen&bogus=1", "tcp://:1?listen&max_clients=0", "tcp://:1?listen&listen" })
+    for(const char *uri : { "", "127.0.0.1:1", "udp://:1?listen", "tcp://:0?listen", "tcp://:1", "tcp://:1?listen&connect_timeout_ms=5", "tcp://:1?listen&max_frame_size=65536",
+            "tcp://:1?listen&bogus=1", "tcp://:1?listen&max_clients=0", "tcp://:1?listen&listen", "tcp://127.0.0.1:1?max_clients=2" })
     {
         INFO(uri);
         CHECK(nst_gateway_add_tcp_input(gateway.get(), uri) == NST_GATEWAY_STATUS_INVALID_ARGUMENT);
         CHECK_FALSE(CGatewayLastError(gateway.get()).empty());
     }
-    CHECK(nst_gateway_add_tcp_input(gateway.get(), "tcp://127.0.0.1:1") == NST_GATEWAY_STATUS_INVALID_ARGUMENT);
+    CHECK(nst_gateway_add_input_uri(gateway.get(), nullptr) == NST_GATEWAY_STATUS_INVALID_ARGUMENT);
+    for(const char *uri : { "", "127.0.0.1:1", "quic://:1?listen", "udp://127.0.0.1:1", "udp://:1?listen&bogus=1", "udp://:1?listen&receive_buffer_size=0", "tcp://:1", "tcp://:1?listen&bogus=1" })
+    {
+        INFO(uri);
+        CHECK(nst_gateway_add_input_uri(gateway.get(), uri) == NST_GATEWAY_STATUS_INVALID_ARGUMENT);
+        CHECK_FALSE(CGatewayLastError(gateway.get()).empty());
+    }
+    CHECK(nst_gateway_add_input_uri(gateway.get(), "udp://127.0.0.1:1") == NST_GATEWAY_STATUS_INVALID_ARGUMENT);
     CHECK_THAT(CGatewayLastError(gateway.get()), Catch::Matchers::ContainsSubstring("listen role"));
+    // Either TCP role is an input; a connecting input and a listening one on the same endpoint differ
+    {
+        CGatewayPtr roles = CreateCGateway();
+        CHECK(nst_gateway_add_tcp_input(roles.get(), "tcp://127.0.0.1:1?connect_timeout_ms=5") == NST_GATEWAY_STATUS_OK);
+        CHECK(nst_gateway_add_input_uri(roles.get(), "tcp://127.0.0.1:1?listen") == NST_GATEWAY_STATUS_OK);
+        CHECK(nst_gateway_add_input_uri(roles.get(), "tcp://127.0.0.1:1") == NST_GATEWAY_STATUS_INVALID_ARGUMENT);
+        CHECK_THAT(CGatewayLastError(roles.get()), Catch::Matchers::ContainsSubstring("duplicate"));
+        CHECK(nst_gateway_add_input_uri(roles.get(), "udp://127.0.0.1:1?listen&receive_buffer_size=4096") == NST_GATEWAY_STATUS_OK);
+        CHECK(nst_gateway_add_input(roles.get(), "127.0.0.1", 1) == NST_GATEWAY_STATUS_INVALID_ARGUMENT);
+    }
     CHECK(nst_gateway_start(gateway.get()) == NST_GATEWAY_STATUS_INVALID_STATE);
     CHECK_THAT(CGatewayLastError(gateway.get()), Catch::Matchers::ContainsSubstring("output"));
 
@@ -2053,6 +2119,68 @@ TEST_CASE("Gateway C API - TCP URI options limit or replace clients", "[gateway]
 }
 
 
+// Dispatches one raw payload until the gateway forwards it, since a TCP peer may still be connecting
+static bool ForwardedFrom(nst::Nst &nst, int output_fd, uint32_t payload_type_id)
+{
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    const std::vector<uint8_t> expected = OpaqueContainer({ static_cast<uint8_t>(payload_type_id) }, payload_type_id);
+    while(std::chrono::steady_clock::now() < deadline)
+    {
+        const uint8_t data = static_cast<uint8_t>(payload_type_id);
+        nst.AddRawPayload(1234, payload_type_id, &data, 1);
+        static_cast<void>(nst.Dispatch());
+        pollfd ready{ output_fd, POLLIN, 0 };
+        while(poll(&ready, 1, 100) == 1)
+        {
+            if(ReceiveFrom(output_fd).data == expected)
+                return true;
+        }
+    }
+    return false;
+}
+
+
+TEST_CASE("Gateway C API - URI inputs swap transports and TCP roles with libnst", "[gateway][c-api][network][tcp]")
+{
+    BoundSocket output = BindLoopback(AF_INET);
+    const auto gateway_connects = AvailableLoopbackEndpoint(SOCK_STREAM);
+    const auto gateway_listens = AvailableLoopbackEndpoint(SOCK_STREAM);
+    const auto udp = AvailableLoopbackEndpoint(SOCK_DGRAM);
+    CGatewayPtr gateway = CreateCGateway();
+    REQUIRE(SetUdpOutput(gateway.get(), output.endpoint) == NST_GATEWAY_STATUS_OK);
+    const std::string connect_uri = "tcp://" + CliEndpoint(gateway_connects) + "?reconnect_max_ms=200";
+    REQUIRE(nst_gateway_add_input_uri(gateway.get(), connect_uri.c_str()) == NST_GATEWAY_STATUS_OK);
+    REQUIRE(nst_gateway_add_input_uri(gateway.get(), TcpInputUri(gateway_listens).c_str()) == NST_GATEWAY_STATUS_OK);
+    REQUIRE(nst_gateway_add_input_uri(gateway.get(), (UdpUri(udp) + "?listen").c_str()) == NST_GATEWAY_STATUS_OK);
+    // The gateway connects before its peer listens: startup order does not matter
+    REQUIRE(nst_gateway_start(gateway.get()) == NST_GATEWAY_STATUS_OK);
+
+    // Each libnst instance differs from the others only in its endpoint URI
+    const auto sender = [](const std::string &uri)
+    {
+        auto nst = nst::Nst::Create();
+        nst->SetConfig(nst::ConfigKey::ENDPOINT_URL, uri);
+        nst->SetConfig(nst::ConfigKey::ACTIVE, true);
+        return nst;
+    };
+    auto listening = sender("tcp://" + CliEndpoint(gateway_connects) + "?listen");
+    auto connecting = sender("tcp://" + CliEndpoint(gateway_listens));
+    auto datagrams = sender(UdpUri(udp));
+
+    CHECK(ForwardedFrom(*listening, output.socket.Get(), 1));
+    CHECK(ForwardedFrom(*connecting, output.socket.Get(), 2));
+    CHECK(ForwardedFrom(*datagrams, output.socket.Get(), 3));
+
+    // A connecting input re-establishes its connection when the peer comes back
+    listening.reset();
+    listening = sender("tcp://" + CliEndpoint(gateway_connects) + "?listen");
+    CHECK(ForwardedFrom(*listening, output.socket.Get(), 4));
+
+    REQUIRE(nst_gateway_stop(gateway.get()) == NST_GATEWAY_STATUS_OK);
+    REQUIRE(nst_gateway_wait(gateway.get()) == NST_GATEWAY_STATUS_OK);
+}
+
+
 TEST_CASE("Gateway - TCP wildcard input binds every available address family", "[gateway][network][tcp]")
 {
     BoundSocket output = BindLoopback(AF_INET);
@@ -2063,6 +2191,8 @@ TEST_CASE("Gateway - TCP wildcard input binds every available address family", "
         { "", 0 },
         nst::gateway::InputTransport::TCP,
         nst::TcpOptions{},
+        nst::network::Role::LISTEN,
+        nst::UdpOptions{},
     });
     nst::gateway::Runtime runtime(std::move(config));
 
@@ -2368,7 +2498,7 @@ TEST_CASE("Gateway manifest cache shares only device details and preserves every
 {
     nst::gateway::ManifestCache cache;
     const auto first = MakeContainer({
-        { nst::IANA_NVIDIA_ID, nst::PAYLOAD_TYPE_SENSOR_MANIFEST_V1, BuildDetailedManifest({ -10, 20 }, 1, "shared", protocol::PLDMSensorUnits_DegreesC, "shared") }
+        { nst::IANA_OCP_ID, nst::PAYLOAD_TYPE_SENSOR_MANIFEST_V1, BuildDetailedManifest({ -10, 20 }, 1, "shared", protocol::PLDMSensorUnits_DegreesC, "shared") }
     });
     ObservePayloads(cache, first);
     ObservePayloads(cache, first);
@@ -2378,7 +2508,7 @@ TEST_CASE("Gateway manifest cache shares only device details and preserves every
     CHECK(snapshot.sensors[0].detail_index == snapshot.sensors[1].detail_index);
 
     const auto second = MakeContainer({
-        { nst::IANA_NVIDIA_ID, nst::PAYLOAD_TYPE_SENSOR_MANIFEST_V1, BuildDetailedManifest({ 30 }, 2, "shared") }
+        { nst::IANA_OCP_ID, nst::PAYLOAD_TYPE_SENSOR_MANIFEST_V1, BuildDetailedManifest({ 30 }, 2, "shared") }
     });
     ObservePayloads(cache, second);
     snapshot = cache.TakeSnapshot();
@@ -2410,7 +2540,7 @@ TEST_CASE("Gateway manifest cache shares only device details and preserves every
     CHECK(a->redfish_metadata()->path()->str() == "shared");
 
     const auto replacement = MakeContainer({
-        { nst::IANA_NVIDIA_ID, nst::PAYLOAD_TYPE_SENSOR_MANIFEST_V1, BuildDetailedManifest({ -10 }, 1, "replacement") }
+        { nst::IANA_OCP_ID, nst::PAYLOAD_TYPE_SENSOR_MANIFEST_V1, BuildDetailedManifest({ -10 }, 1, "replacement") }
     });
     ObservePayloads(cache, replacement);
     snapshot = cache.TakeSnapshot();
@@ -2420,11 +2550,11 @@ TEST_CASE("Gateway manifest cache shares only device details and preserves every
     CHECK(snapshot.details[*snapshot.sensors[1].detail_index].fields[3] == "shared");
 
     const auto other_namespace = MakeContainer({
-        { nst::IANA_OCP_ID, nst::PAYLOAD_TYPE_SENSOR_MANIFEST_V1, BuildDetailedManifest({ 90 }, 4, "ignored") }
+        { nst::IANA_NVIDIA_ID, nst::PAYLOAD_TYPE_SENSOR_MANIFEST_V1, BuildDetailedManifest({ 90 }, 4, "ignored") }
     });
     ObservePayloads(cache, other_namespace);
     const auto invalid_flatbuffer = MakeContainer({
-        { nst::IANA_NVIDIA_ID, nst::PAYLOAD_TYPE_SENSOR_MANIFEST_V1, { 0xff } }
+        { nst::IANA_OCP_ID, nst::PAYLOAD_TYPE_SENSOR_MANIFEST_V1, { 0xff } }
     });
     ObservePayloads(cache, invalid_flatbuffer);
     CHECK(cache.TakeSnapshot().sensors.size() == 3);
@@ -2437,7 +2567,7 @@ TEST_CASE("Gateway manifest cache shares only device details and preserves every
     const std::array mixed_sensors{ with_urn, without_urn };
     builder.Finish(protocol::CreateSensorManifest(builder, builder.CreateVector(mixed_sensors.data(), mixed_sensors.size())));
     const auto missing_urn = MakeContainer({
-        { nst::IANA_NVIDIA_ID, nst::PAYLOAD_TYPE_SENSOR_MANIFEST_V1, { builder.GetBufferPointer(), builder.GetBufferPointer() + builder.GetSize() } }
+        { nst::IANA_OCP_ID, nst::PAYLOAD_TYPE_SENSOR_MANIFEST_V1, { builder.GetBufferPointer(), builder.GetBufferPointer() + builder.GetSize() } }
     });
     const char *reason = ObservePayloads(cache, missing_urn);
     REQUIRE(reason != nullptr);
@@ -2450,7 +2580,7 @@ TEST_CASE("Gateway manifest cache shares only device details and preserves every
     })
     {
         const auto update = MakeContainer({
-            { nst::IANA_NVIDIA_ID, nst::PAYLOAD_TYPE_SENSOR_MANIFEST_V1, BuildDetailedManifest({ sensor_id }, device_id, "replacement") }
+            { nst::IANA_OCP_ID, nst::PAYLOAD_TYPE_SENSOR_MANIFEST_V1, BuildDetailedManifest({ sensor_id }, device_id, "replacement") }
         });
         ObservePayloads(cache, update);
     }
@@ -2470,7 +2600,7 @@ TEST_CASE("Gateway manifest cache preserves sensor labels and GPU management uni
 
     nst::gateway::ManifestCache cache;
     ObservePayloads(cache, MakeContainer({
-                               { nst::IANA_NVIDIA_ID, nst::PAYLOAD_TYPE_SENSOR_MANIFEST_V1, { builder.GetBufferPointer(), builder.GetBufferPointer() + builder.GetSize() } }
+                               { nst::IANA_OCP_ID, nst::PAYLOAD_TYPE_SENSOR_MANIFEST_V1, { builder.GetBufferPointer(), builder.GetBufferPointer() + builder.GetSize() } }
     }));
     const auto snapshot = cache.TakeSnapshot();
     const auto serialized = nst::gateway::ManifestCache::BuildPayload(snapshot, 0, snapshot.sensors.size(), 1472);
@@ -2495,7 +2625,7 @@ TEST_CASE("Gateway manifest cache interns device details across units and Redfis
     })
     {
         const auto packet = MakeContainer({
-            { nst::IANA_NVIDIA_ID, nst::PAYLOAD_TYPE_SENSOR_MANIFEST_V1, BuildDetailedManifest({ sensor_id }, 7, "same-device", unit, path) }
+            { nst::IANA_OCP_ID, nst::PAYLOAD_TYPE_SENSOR_MANIFEST_V1, BuildDetailedManifest({ sensor_id }, 7, "same-device", unit, path) }
         });
         ObservePayloads(cache, packet);
     }
@@ -2525,7 +2655,7 @@ TEST_CASE("Gateway manifest cache interns device details across units and Redfis
     for(int32_t sensor_id : { 1, 2, 3 })
     {
         const auto replacement = MakeContainer({
-            { nst::IANA_NVIDIA_ID, nst::PAYLOAD_TYPE_SENSOR_MANIFEST_V1, BuildDetailedManifest({ sensor_id }, 7, "replacement") }
+            { nst::IANA_OCP_ID, nst::PAYLOAD_TYPE_SENSOR_MANIFEST_V1, BuildDetailedManifest({ sensor_id }, 7, "replacement") }
         });
         ObservePayloads(cache, replacement);
         snapshot = cache.TakeSnapshot();
@@ -2539,10 +2669,10 @@ TEST_CASE("Gateway manifest snapshots remain valid during concurrent replacement
 {
     nst::gateway::ManifestCache cache;
     const auto first = MakeContainer({
-        { nst::IANA_NVIDIA_ID, nst::PAYLOAD_TYPE_SENSOR_MANIFEST_V1, BuildDetailedManifest({ 1, 2 }, 1, "first") }
+        { nst::IANA_OCP_ID, nst::PAYLOAD_TYPE_SENSOR_MANIFEST_V1, BuildDetailedManifest({ 1, 2 }, 1, "first") }
     });
     const auto second = MakeContainer({
-        { nst::IANA_NVIDIA_ID, nst::PAYLOAD_TYPE_SENSOR_MANIFEST_V1, BuildDetailedManifest({ 1, 2 }, 1, "second") }
+        { nst::IANA_OCP_ID, nst::PAYLOAD_TYPE_SENSOR_MANIFEST_V1, BuildDetailedManifest({ 1, 2 }, 1, "second") }
     });
     ObservePayloads(cache, first);
     auto writer = std::async(std::launch::async,
@@ -2590,10 +2720,10 @@ TEST_CASE("Gateway C API dispatches a cached manifest from multiple inputs", "[g
     CHECK(nst_gateway_dispatch_cached_manifest(gateway.get()) == NST_GATEWAY_STATUS_OK);
 
     const auto first = MakeContainer({
-        { nst::IANA_NVIDIA_ID, nst::PAYLOAD_TYPE_SENSOR_MANIFEST_V1, BuildDetailedManifest({ 1, 2 }, 1, "first") }
+        { nst::IANA_OCP_ID, nst::PAYLOAD_TYPE_SENSOR_MANIFEST_V1, BuildDetailedManifest({ 1, 2 }, 1, "first") }
     });
     const auto second = MakeContainer({
-        { nst::IANA_NVIDIA_ID, nst::PAYLOAD_TYPE_SENSOR_MANIFEST_V1, BuildDetailedManifest({ 3 }, 2, "second") }
+        { nst::IANA_OCP_ID, nst::PAYLOAD_TYPE_SENSOR_MANIFEST_V1, BuildDetailedManifest({ 3 }, 2, "second") }
     });
     SendTo(first_input, first);
     SendTo(second_input, second);
@@ -2640,7 +2770,7 @@ TEST_CASE("Gateway dispatch splits a cached manifest into transport sized batche
             device_ids.push_back(static_cast<int32_t>(ids.size() + index));
         ids.insert(ids.end(), device_ids.begin(), device_ids.end());
         const auto input = MakeContainer({
-            { nst::IANA_NVIDIA_ID, nst::PAYLOAD_TYPE_SENSOR_MANIFEST_V1, BuildDetailedManifest(device_ids, device, "batch") }
+            { nst::IANA_OCP_ID, nst::PAYLOAD_TYPE_SENSOR_MANIFEST_V1, BuildDetailedManifest(device_ids, device, "batch") }
         });
         SendTo(runtime.BoundInput(0).endpoint, input);
         runtime.ForwardOne(0);
@@ -2680,13 +2810,13 @@ TEST_CASE("Gateway cached manifest dispatch reports an oversized sensor", "[gate
     size_t length = TARGET_SIZE - 200;
     auto manifest = BuildDetailedManifest({ 4 }, 1, std::string(length, 'm'));
     nst::gateway::ManifestCache probe;
-    probe.Observe(nst::IANA_NVIDIA_ID, nst::PAYLOAD_TYPE_SENSOR_MANIFEST_V1, manifest.data(), static_cast<uint16_t>(manifest.size()));
+    probe.Observe(nst::IANA_OCP_ID, nst::PAYLOAD_TYPE_SENSOR_MANIFEST_V1, manifest.data(), static_cast<uint16_t>(manifest.size()));
     const auto probed = nst::gateway::ManifestCache::BuildPayload(probe.TakeSnapshot(), 0, 1, std::numeric_limits<size_t>::max());
     REQUIRE(probed);
     length += TARGET_SIZE - probed->size();
     manifest = BuildDetailedManifest({ 4 }, 1, std::string(length, 'm'));
     const auto input = MakeContainer({
-        { nst::IANA_NVIDIA_ID, nst::PAYLOAD_TYPE_SENSOR_MANIFEST_V1, manifest }
+        { nst::IANA_OCP_ID, nst::PAYLOAD_TYPE_SENSOR_MANIFEST_V1, manifest }
     });
     REQUIRE(input.size() <= 65507);
     SendTo(runtime.BoundInput(0).endpoint, input);
@@ -2704,7 +2834,7 @@ TEST_CASE("Gateway cached manifest dispatch reports unavailable QUIC output", "[
     config.output.transport = nst::gateway::OutputTransport::QUIC;
     nst::gateway::Runtime runtime(std::move(config));
     const auto input = MakeContainer({
-        { nst::IANA_NVIDIA_ID, nst::PAYLOAD_TYPE_SENSOR_MANIFEST_V1, BuildDetailedManifest({ 5 }, 1, "offline") }
+        { nst::IANA_OCP_ID, nst::PAYLOAD_TYPE_SENSOR_MANIFEST_V1, BuildDetailedManifest({ 5 }, 1, "offline") }
     });
     SendTo(runtime.BoundInput(0).endpoint, input);
     runtime.ForwardOne(0);

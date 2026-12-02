@@ -243,6 +243,9 @@ void GatewayRunner::worker_main()
             {
                 std::scoped_lock lock(_queue_mutex);
                 _completed = command->seq;
+                // Under the lock: a host that reads the new count also finds this wake, and the wake the command
+                // sent from inside handle_command may have been read before the count moved.
+                signal_host();
             }
             _done_cv.notify_all();
         }

@@ -41,7 +41,7 @@ public:
     };
 
     /// One payload for the upstream output, which adds the container framing
-    using SendCallback = std::function<void(uint32_t payload_type_id, const uint8_t *data, uint16_t size)>;
+    using SendCallback = std::function<void(uint64_t generation, uint32_t payload_type_id, const uint8_t *data, uint16_t size)>;
     using DebugCallback = std::function<void(const std::string &)>;
 
     /// @param send delivers one NVIDIA payload upstream; @param debug is empty when logging is off
@@ -63,7 +63,7 @@ public:
 
     /// Starts a new upstream session and replays only announcements for devices the host still owns.
     /// Passing false invalidates pending replies before the replacement connection starts.
-    void ReplayAnnouncements(bool ready = true);
+    void ReplayAnnouncements(uint64_t generation, bool ready);
 
 private:
     struct UrnKey

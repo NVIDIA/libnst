@@ -38,7 +38,7 @@ public:
         // The UDP transport sends without I/O threads.
     }
 
-    SendResult Send(uint32_t iana_id, uint32_t payload_type_id, const uint8_t *data, uint16_t size, const std::string &input_description) override
+    SendResult Send(uint32_t iana_id, uint32_t payload_type_id, const uint8_t *data, uint16_t size, const std::string &input_description, std::optional<uint64_t>) override
     {
         std::scoped_lock lock(_mutex);
         if(!_transport.AddPayload(iana_id, payload_type_id, data, size))

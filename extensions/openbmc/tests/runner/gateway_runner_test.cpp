@@ -166,7 +166,7 @@ TEST_CASE("a fault applied again with the same reason is logged at error once, t
     Desired d = running_udp();
     d.run = false;
     d.fault = true;
-    d.reason = "no certificate authority for the quic:// collector: no certificate in the Truststore /t and no extra_ca_file";
+    d.reason = "no certificate authority for the quic:// collector: no certificate in the Truststore /t";
     logs().clear();
     r.apply(d, "");
     REQUIRE(settle(r) == State::Degraded);
@@ -251,6 +251,35 @@ TEST_CASE("a changed desired state destroys and recreates the instance", "[runne
     // a changed trust bundle path alone also recreates
     r.apply(d, "/run/nst/ca-bundle-x.pem");
     CHECK(settle(r) == State::Ready);
+}
+
+
+TEST_CASE("new client certificate content recreates the instance; the same content keeps it", "[runner]")
+{
+    fake::reset();
+    GatewayRunner r(sink);
+    Desired d = running_udp();
+    d.client_cert_file = "/etc/ssl/certs/nst-client/client.pem";
+    d.client_key_file = d.client_cert_file;
+    d.client_identity = "0123456789abcdef";
+    r.apply(d, "/run/nst/ca-bundle-x.pem");
+    REQUIRE(settle(r) == State::Ready);
+    CHECK(fake::last_client_certificate_path() == d.client_cert_file);
+    r.apply(d, "/run/nst/ca-bundle-x.pem"); // the file written again with the same bytes
+    CHECK(settle(r) == State::Ready);
+    CHECK(count("create") == 1);
+    d.client_identity = "fedcba9876543210"; // replaced: same path, new content
+    r.apply(d, "/run/nst/ca-bundle-x.pem");
+    CHECK(settle(r) == State::Ready);
+    CHECK(count("create") == 2);
+    CHECK(count("destroy") == 1);
+    d.client_cert_file.clear(); // deleted: no client certificate
+    d.client_key_file.clear();
+    d.client_identity.clear();
+    r.apply(d, "/run/nst/ca-bundle-x.pem");
+    CHECK(settle(r) == State::Ready);
+    CHECK(count("create") == 3);
+    CHECK(fake::last_client_certificate_path().empty());
 }
 
 
@@ -393,6 +422,33 @@ TEST_CASE("a start that cannot bind the ingress is Degraded with the library's b
     CHECK(settle(r) == State::Ready);
     CHECK(r.last_error().empty());
     CHECK(fake::live_instances() == 1);
+}
+
+
+TEST_CASE("a completed command wakes the host after it counts as completed", "[runner]")
+{
+    // The daemon prunes trust bundles on a wake once completed_sequence() reaches submitted_sequence(); a command's
+    // last wake must therefore come after its completion is visible, or the host can see it busy and get no other wake.
+    fake::reset();
+    GatewayRunner r(sink);
+    Desired stopped = running_udp();
+    stopped.run = false;
+    for(int i = 0; i < 20; ++i)
+    {
+        r.apply(i % 2 == 0 ? running_udp() : stopped, "");
+        bool idle_on_wake = false;
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+        while(!idle_on_wake && std::chrono::steady_clock::now() < deadline)
+        {
+            if(wake_readable(r.wake_fd(), 50))
+            {
+                r.on_wake();
+                idle_on_wake = r.completed_sequence() == r.submitted_sequence();
+            }
+        }
+        REQUIRE(idle_on_wake);
+    }
+    CHECK(settle(r) == State::Stopped);
 }
 
 

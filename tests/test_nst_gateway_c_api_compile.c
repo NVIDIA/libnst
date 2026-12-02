@@ -48,6 +48,8 @@ int main(void)
         return 1;
     if(nst_gateway_add_tcp_input(gateway, "tcp://127.0.0.1:9092?listen") != NST_GATEWAY_STATUS_OK)
         return 1;
+    if(nst_gateway_add_input_uri(gateway, "tcp://127.0.0.1:9093") != NST_GATEWAY_STATUS_OK)
+        return 1;
     uint8_t uuid[16] = { 0 };
     if(nst_gateway_set_system_uuid(gateway, uuid) != NST_GATEWAY_STATUS_OK)
         return 1;
