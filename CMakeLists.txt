@@ -124,7 +124,7 @@ set(CPACK_RESOURCE_FILE_README "${CMAKE_SOURCE_DIR}/README.md")
 
 # Binary packages: CPack produces one TGZ per component (see cpack_add_component below).
 #   libnst     — libraries, headers, gateway, demos, unit test runner (test_nst)
-#   libnst_qa  — nstigator + scripts/qa/e2e (functional E2E QA)
+#   libnst_qa  — nstigator, nstener, actuate + scripts/qa/e2e (functional E2E QA)
 set(CPACK_ARCHIVE_COMPONENT_INSTALL ON)
 set(CPACK_COMPONENTS_GROUPING IGNORE)
 
@@ -361,7 +361,7 @@ cpack_add_component(libnst
     DESCRIPTION "Libraries, headers, UDP/TCP input gateway with UDP/QUIC output, demos, nstener, and unit test runner (test_nst)")
 cpack_add_component(libnst_qa
     DISPLAY_NAME "libnst QA"
-    DESCRIPTION "libnst runtime, nstigator, and scripts under scripts/qa/e2e (functional E2E QA)")
+    DESCRIPTION "libnst runtime, nstigator, nstener, actuate, and scripts under scripts/qa/e2e (functional E2E QA)")
 if(NST_BUILD_NSTOSCOPE)
     cpack_add_component(nstoscope
         DISPLAY_NAME "nstoscope"
@@ -401,6 +401,6 @@ add_custom_target(qa_package
         -D CPACK_COMPONENTS_ALL=libnst_qa
         --config "${CMAKE_BINARY_DIR}/CPackConfig.cmake"
     WORKING_DIRECTORY "${CMAKE_BINARY_DIR}"
-    COMMENT "Create QA TGZ (nstigator + E2E scripts only)"
+    COMMENT "Create QA TGZ (QA tools + E2E scripts only)"
     VERBATIM)
-add_dependencies(qa_package nstigator)
+add_dependencies(qa_package actuate nstener nstigator)

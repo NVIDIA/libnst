@@ -122,12 +122,6 @@ ParseResult parse_arguments(const std::vector<std::string_view> &arguments)
     bool have_output = false;
     bool have_udp_receive_buffer_size = false;
     bool have_debug = false;
-#ifndef NST_DISABLE_QUIC
-    bool have_quic_ca = false;
-    bool have_quic_client_certificate = false;
-    bool have_quic_client_key = false;
-    bool have_quic_server_name = false;
-#endif
 
     for(size_t index = 0; index < arguments.size(); ++index)
     {
@@ -158,12 +152,16 @@ ParseResult parse_arguments(const std::vector<std::string_view> &arguments)
         bool known = is_output || is_input || is_system_uuid || is_udp_receive_buffer_size;
 #ifndef NST_DISABLE_QUIC
         const bool is_quic_mode = argument == "--quic-mode";
-        const bool is_quic_ca = argument == "--quic-ca";
-        const bool is_quic_client_certificate = argument == "--quic-client-cert";
-        const bool is_quic_client_key = argument == "--quic-client-key";
-        const bool is_quic_server_name = argument == "--quic-server-name";
-        const bool is_quic_tls = is_quic_ca || is_quic_client_certificate || is_quic_client_key || is_quic_server_name;
-        known = known || is_quic_mode || is_quic_tls;
+        std::string_view quic_tls_key;
+        if(argument == "--quic-ca")
+            quic_tls_key = "ca";
+        else if(argument == "--quic-client-cert")
+            quic_tls_key = "cert";
+        else if(argument == "--quic-client-key")
+            quic_tls_key = "key";
+        else if(argument == "--quic-server-name")
+            quic_tls_key = "server_name";
+        known = known || is_quic_mode || !quic_tls_key.empty();
 #endif
         if(!known)
         {
@@ -245,45 +243,21 @@ ParseResult parse_arguments(const std::vector<std::string_view> &arguments)
         }
 
 #ifndef NST_DISABLE_QUIC
-        if(is_quic_tls)
+        if(!quic_tls_key.empty())
         {
-            bool *seen = nullptr;
-            std::string *destination = nullptr;
-            if(is_quic_ca)
-            {
-                seen = &have_quic_ca;
-                destination = &result.config.quic_ca_path;
-            }
-            else if(is_quic_client_certificate)
-            {
-                seen = &have_quic_client_certificate;
-                destination = &result.config.quic_client_certificate_path;
-            }
-            else if(is_quic_client_key)
-            {
-                seen = &have_quic_client_key;
-                destination = &result.config.quic_client_key_path;
-            }
-            else
-            {
-                seen = &have_quic_server_name;
-                destination = &result.config.quic_server_name;
-            }
-            if(*seen)
+            if(!result.config.quic_tls_overrides.try_emplace(quic_tls_key, value).second)
             {
                 result.error = std::string(argument) + " may only be specified once";
                 return result;
             }
-            *seen = true;
-            *destination = value;
-            result.config.quic_tls_configured = true;
             continue;
         }
 #endif
 
-        if(is_tcp_input)
+        // URIs are validated by the C API and passed through unchanged
+        if(is_tcp_input || value.find("://") != std::string_view::npos)
         {
-            result.config.inputs.push_back({ {}, 0, true, std::string(value) });
+            result.config.inputs.push_back(Endpoint{ {}, 0, is_tcp_input, std::string(value) });
             continue;
         }
 
@@ -327,12 +301,14 @@ std::string usage(std::string_view program_name)
     constexpr std::string_view QUIC_USAGE = "";
     constexpr std::string_view OUTPUT_SCHEMES = "udp://";
 #endif
-    usage << "Usage: " << program_name << " --output|-o URI (--input|-i HOST:PORT | --tcp-input URI) [...] [--udp-receive-buffer-size BYTES] [--system-uuid UUID]" << QUIC_USAGE << " [--debug]\n"
+    usage << "Usage: " << program_name << " --output|-o URI (--input|-i HOST:PORT|URI | --tcp-input URI) [...] [--udp-receive-buffer-size BYTES] [--system-uuid UUID]" << QUIC_USAGE << " [--debug]\n"
           << "\n"
           << "Options:\n"
           << "  --output, -o URI                " << OUTPUT_SCHEMES << " output destination\n"
-          << "  --input, -i HOST:PORT           UDP bind endpoint; repeat for additional inputs\n"
-          << "  --tcp-input URI                 TCP listen URI, e.g. tcp://:10002?listen; repeat for additional inputs\n"
+          << "  --input, -i HOST:PORT|URI       UDP bind endpoint, or an input URI such as\n"
+          << "                                 udp://:10001?listen, tcp://:10002?listen, or\n"
+          << "                                 tcp://host:10002 (connects); repeat for additional inputs\n"
+          << "  --tcp-input URI                 TCP input URI, listening or connecting; repeat for additional inputs\n"
           << "  --udp-receive-buffer-size BYTES Request 1.." << std::numeric_limits<int>::max() / 2 << " bytes per UDP input socket\n"
           << "                                 Default: system setting; startup fails if unmet\n"
           << "                                 Linux reports twice the accepted request; limited by net.core.rmem_max\n"
@@ -340,8 +316,9 @@ std::string usage(std::string_view program_name)
 #ifndef NST_DISABLE_QUIC
     usage << "  --quic-mode stream|datagram     QUIC output mode (default: stream)\n"
           << "  --quic-ca PATH                  Private CA bundle replacing system trust\n"
-          << "  --quic-client-cert PATH         Client certificate for mutual TLS\n"
-          << "  --quic-client-key PATH          Client private key for mutual TLS\n"
+          << "  --quic-client-cert PATH         Local certificate: client certificate, or the\n"
+          << "                                 server certificate of a quic://...?listen output\n"
+          << "  --quic-client-key PATH          Private key of the local certificate\n"
           << "  --quic-server-name NAME         Override QUIC SNI and certificate name\n";
 #endif
     usage << "  --debug                         Log setup details and unusual socket conditions\n"

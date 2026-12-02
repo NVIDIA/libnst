@@ -7,12 +7,17 @@ SPDX-License-Identifier: Apache-2.0
 
 ## Purpose
 
-`actuate` is a minimal actuation controller for manual end-to-end checks of
+`actuate` is a minimal actuation controller for end-to-end checks of
 the libnst actuation control channel, directly over TCP or through the gateway
 over QUIC. It waits for an `ActuationAnnouncement`, prints the announced knobs,
 then sends one `ActuationRequest` for knobs of one device and prints the
 `ActuationResponse`. The QUIC listener and `--cert`/`--key` exist only in a
 build with `NST_ENABLE_QUIC=ON`, the default.
+
+It ships in the `libnst_qa` package component, where
+`scripts/qa/e2e/test_actuation.sh` drives it against `nstigator actuation`.
+The `waiting for an actuation announcement` line is flushed immediately, so
+scripts can wait for it before starting libnst.
 
 ## Links against
 

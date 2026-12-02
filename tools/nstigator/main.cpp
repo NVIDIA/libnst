@@ -4,10 +4,13 @@
 #include <algorithm>
 #include <arpa/inet.h>
 #include <array>
+#include <atomic>
 #include <chrono>
+#include <csignal>
 #include <cstdlib>
 #include <cstring>
 #include <fmt/format.h>
+#include <fmt/ranges.h>
 #include <iostream>
 #include <limits>
 #include <memory>
@@ -20,9 +23,19 @@
 #include <system_error>
 #include <thread>
 #include <unistd.h>
+#include <variant>
 #include <vector>
+#include "../uuid.h"
 #include "nst_api.h"
 #include "nst_defs.h"
+#include "uri.h"
+
+static std::atomic<bool> g_nstigator_stop = false;
+
+static void nstigator_on_signal(int)
+{
+    g_nstigator_stop.store(true, std::memory_order_relaxed);
+}
 
 namespace
 {
@@ -31,6 +44,10 @@ constexpr uint16_t kDefaultQAPort = 29437;
 constexpr uint32_t kDeviceSchemaId = 1;
 constexpr uint64_t kDeviceId = 1;
 constexpr auto TCP_MANIFEST_INTERVAL = std::chrono::seconds(5);
+// The HMC device of schema_db/nvidia-5703.json; its schema ID binds it to the root instance.
+constexpr uint32_t kHmcSchemaId = 393473;
+constexpr uint64_t kAutoManifestIntervalMs = 500;
+constexpr uint64_t kAutoTelemetryIntervalMs = 100;
 
 uint16_t default_port_from_env()
 {
@@ -56,15 +73,35 @@ void print_usage(const char *argv0)
               << "  negative    Send negative probes (malformed UDP payloads)" << std::endl
               << "  latency     Run a timed burst with latency" << std::endl
               << "  soak        Run a timed soak" << std::endl
+              << "  devices     Two devices, signed sensor IDs, a partial manifest, interval readings, RemoveDevice" << std::endl
+              << "  actuation   Register CPU and GPU power knobs on tcp://host:port and print each request" << std::endl
+              << "  schema      Resolve one sensor through a schema database and send a reading" << std::endl
               << "Options:" << std::endl
               << "  --host | -h <address>       Destination address (default: 127.0.0.1)" << std::endl
               << "  --port | -p <port>          Destination port (default: 29437)" << std::endl
+#ifndef NST_DISABLE_QUIC
+              << "  --transport <udp|tcp|quic>  Transport protocol (default: udp; negative requires udp)" << std::endl
+              << "  --ca <file>                 quic: CA file that verifies the server" << std::endl
+              << "  --cert <file>               quic: PEM client certificate (with --key)" << std::endl
+              << "  --key <file>                quic: PEM client private key (with --cert)" << std::endl
+              << "  --server-name <name>        quic: TLS server name (default: the host)" << std::endl
+              << "  --quic-mode <mode>          quic: datagram or stream (default: datagram)" << std::endl
+#else
               << "  --transport <udp|tcp>       Transport protocol (default: udp; negative requires udp)" << std::endl
+#endif
+              << "  --listen                    tcp and actuation: listen for the peer instead of connecting" << std::endl
               << "  --count <count>             Count of dispatches (default: 12000)" << std::endl
               << "  --case <case>               Case number for throughput mode (1..6)" << std::endl
-              << "  --seconds <seconds>         Seconds to run soak mode (default: 60)" << std::endl
+              << "  --seconds <seconds>         Seconds to run soak or actuation mode (default: 60)" << std::endl
               << "  --rate <rate>               Dispatches per second (burst: unlimited; soak: 500)" << std::endl
-              << "  --soak-manifest-every <N>   Extra DispatchManifest every N payload iterations (0 = no iteration-based refresh)" << std::endl;
+              << "  --soak-manifest-every <N>   Extra DispatchManifest every N payload iterations (0 = no iteration-based refresh)" << std::endl
+              << "  --system-uuid <uuid>        Send telemetry as type 3 aggregates with this system UUID" << std::endl
+              << "  --auto-send                 burst: let the worker dispatch telemetry and manifests" << std::endl
+              << "  --continue-on-failure       burst and soak: count failed dispatches instead of exiting" << std::endl
+              << "  --device-id <id>            actuation: device ID of the knobs' device (default: 1)" << std::endl
+              << "  --schema-db <file>          schema: compiled schema database (required)" << std::endl
+              << "  --instance <path>           schema: child instance (default: GPU_1)" << std::endl
+              << "  --sensor <name>             schema: sensor name (default: temp)" << std::endl;
 }
 
 struct app_config
@@ -79,6 +116,19 @@ struct app_config
     std::optional<unsigned> rate;
     /// Extra DispatchManifest every N payload iterations (i>0 && i%N==0). 0 disables iteration-based refreshes.
     unsigned soak_manifest_every = 0;
+    bool listen = false;
+    std::string ca;
+    std::string cert;
+    std::string key;
+    std::string server_name;
+    std::string quic_mode = "datagram";
+    std::optional<nst::SystemUUID> system_uuid;
+    bool auto_send = false;
+    bool continue_on_failure = false;
+    uint64_t device_id = kDeviceId;
+    std::string schema_db;
+    std::string instance = "GPU_1";
+    std::string sensor = "temp";
 };
 
 struct throughput_spec
@@ -141,9 +191,39 @@ uint64_t parse_arg_value(const char *arg, std::string_view name)
     return 0;
 }
 
+#ifndef NST_DISABLE_QUIC
+/// The QUIC TLS or mode setting an option names, or nullptr.
+std::string *quic_option(app_config &cfg, std::string_view option)
+{
+    if(option == "--ca")
+        return &cfg.ca;
+    if(option == "--cert")
+        return &cfg.cert;
+    if(option == "--key")
+        return &cfg.key;
+    if(option == "--server-name")
+        return &cfg.server_name;
+    if(option == "--quic-mode")
+        return &cfg.quic_mode;
+    return nullptr;
+}
+#endif
+
+/// The schema mode setting an option names, or nullptr.
+std::string *schema_option(app_config &cfg, std::string_view option)
+{
+    if(option == "--schema-db")
+        return &cfg.schema_db;
+    if(option == "--instance")
+        return &cfg.instance;
+    if(option == "--sensor")
+        return &cfg.sensor;
+    return nullptr;
+}
+
 bool parse_args(int argc, char *argv[], app_config &cfg)
 {
-    const std::vector<std::string> modes = { "correctness", "burst", "throughput", "negative", "latency", "soak" };
+    const std::vector<std::string> modes = { "correctness", "burst", "throughput", "negative", "latency", "soak", "devices", "actuation", "schema" };
     if(argc < 2)
         return false;
     cfg.mode = std::string(argv[1]);
@@ -166,8 +246,63 @@ bool parse_args(int argc, char *argv[], app_config &cfg)
             if(i + 1 >= argc)
                 return false;
             cfg.transport = argv[i + 1];
+#ifndef NST_DISABLE_QUIC
+            if(cfg.transport != "udp" && cfg.transport != "tcp" && cfg.transport != "quic")
+#else
             if(cfg.transport != "udp" && cfg.transport != "tcp")
+#endif
+            {
+                std::cerr << fmt::format("error: unknown transport '{}'\n", cfg.transport);
                 return false;
+            }
+            i += 2;
+        }
+#ifndef NST_DISABLE_QUIC
+        else if(std::string *tls = quic_option(cfg, a); tls)
+        {
+            if(i + 1 >= argc)
+                return false;
+            *tls = argv[i + 1];
+            i += 2;
+        }
+#endif
+        else if(a == "--listen")
+        {
+            cfg.listen = true;
+            ++i;
+        }
+        else if(a == "--auto-send")
+        {
+            cfg.auto_send = true;
+            ++i;
+        }
+        else if(a == "--continue-on-failure")
+        {
+            cfg.continue_on_failure = true;
+            ++i;
+        }
+        else if(a == "--system-uuid")
+        {
+            nst::SystemUUID uuid{};
+            if(i + 1 >= argc || cfg.system_uuid || !parse_system_uuid(argv[i + 1], uuid.data()))
+                return false;
+            cfg.system_uuid = uuid;
+            i += 2;
+        }
+        else if(a == "--device-id")
+        {
+            if(i + 1 >= argc)
+                return false;
+            cfg.device_id = parse_arg_value(argv[i + 1], a);
+            if(cfg.device_id == 0)
+                return false;
+            i += 2;
+        }
+        else if(std::string *schema = schema_option(cfg, a); schema)
+        {
+            if(i + 1 >= argc)
+                return false;
+            *schema = argv[i + 1];
             i += 2;
         }
         else if(a == "--port" || a == "-p")
@@ -228,6 +363,24 @@ bool parse_args(int argc, char *argv[], app_config &cfg)
         }
         else
             return false;
+    }
+    const bool tls_given = !cfg.ca.empty() || !cfg.cert.empty() || !cfg.key.empty() || !cfg.server_name.empty() || cfg.quic_mode != "datagram";
+    if(cfg.transport != "quic" && tls_given)
+    {
+        std::cerr << "error: --ca, --cert, --key, --server-name, and --quic-mode require --transport quic\n";
+        return false;
+    }
+    if(cfg.quic_mode != "datagram" && cfg.quic_mode != "stream")
+        return false;
+    if(cfg.listen && cfg.transport != "tcp" && cfg.mode != "actuation")
+    {
+        std::cerr << "error: --listen requires --transport tcp\n";
+        return false;
+    }
+    if(cfg.mode == "schema" && cfg.schema_db.empty())
+    {
+        std::cerr << "error: schema mode requires --schema-db\n";
+        return false;
     }
     // Malformed datagram probes exercise UDP framing only.
     return cfg.mode != "negative" || cfg.transport == "udp";
@@ -303,18 +456,54 @@ void send_negative_probes(const std::string &host, uint16_t port)
     std::cout << fmt::format("nstigator_negative_probes_sent={}\n", sent);
 }
 
-/// Create an active UDP/TCP publisher with manual manifests; TCP readiness is checked by the initial manifest send.
+/// Build scheme://host:port with the role and QUIC settings as URI query keys.
+std::string endpoint_url(const app_config &cfg, std::string_view scheme)
+{
+    const auto host = cfg.host.find(':') != std::string::npos && cfg.host.front() != '[' ? fmt::format("[{}]", cfg.host) : cfg.host;
+    std::vector<std::string> query;
+    if(cfg.listen)
+        query.emplace_back("listen");
+    if(scheme == "quic")
+    {
+        if(cfg.quic_mode == "stream")
+            query.emplace_back("mode=stream");
+        // TLS file paths and names are query values, so they must be percent-encoded.
+        for(const auto &[name, value] : {
+                std::pair{ "ca",          &cfg.ca          },
+                std::pair{ "cert",        &cfg.cert        },
+                std::pair{ "key",         &cfg.key         },
+                std::pair{ "server_name", &cfg.server_name }
+        })
+        {
+            if(!value->empty())
+                query.push_back(fmt::format("{}={}", name, nst::network::percent_encode(*value)));
+        }
+    }
+    const std::string url = fmt::format("{}://{}:{}", scheme, host, cfg.port);
+    return query.empty() ? url : fmt::format("{}?{}", url, fmt::join(query, "&"));
+}
+
+/// Create an active publisher with manual manifests unless --auto-send; connection readiness is checked by the initial manifest send.
 nst::NstPtr make_nst(const app_config &cfg)
 {
     nst::NstPtr z = nst::Nst::Create();
     if(!z)
         throw std::runtime_error("make_nst: Nst::Create() returned null");
     // Configure every publishing mode through one endpoint construction site.
-    const auto host = cfg.host.find(':') != std::string::npos && cfg.host.front() != '[' ? fmt::format("[{}]", cfg.host) : cfg.host;
-    z->SetConfig(nst::ConfigKey::ENDPOINT_URL, fmt::format("{}://{}:{}", cfg.transport, host, cfg.port));
+    z->SetConfig(nst::ConfigKey::ENDPOINT_URL, endpoint_url(cfg, cfg.transport));
     z->SetConfig(nst::ConfigKey::ACTIVE, true);
-    z->SetConfig(nst::ConfigKey::TRANSPORT_PACKET_SIZE, 10240ULL);
-    z->SetConfig(nst::ConfigKey::MANIFEST_AUTO_SEND, false);
+    // A QUIC datagram must fit the negotiated MaxSendLength, so keep the transport's own limit there.
+    if(cfg.transport != "quic" || cfg.quic_mode == "stream")
+        z->SetConfig(nst::ConfigKey::TRANSPORT_PACKET_SIZE, 10240ULL);
+    z->SetConfig(nst::ConfigKey::MANIFEST_AUTO_SEND, cfg.auto_send);
+    if(cfg.auto_send)
+    {
+        z->SetConfig(nst::ConfigKey::MANIFEST_INTERVAL_MS, kAutoManifestIntervalMs);
+        z->SetConfig(nst::ConfigKey::TELEMETRY_INTERVAL_MS, kAutoTelemetryIntervalMs);
+        z->SetConfig(nst::ConfigKey::TELEMETRY_AUTO_SEND, true);
+    }
+    if(cfg.system_uuid)
+        z->SetConfig(nst::ConfigKey::SYSTEM_UUID, cfg.system_uuid);
     return z;
 }
 
@@ -340,14 +529,68 @@ static void dispatch_initial_manifest(nst::Nst *publisher)
 }
 
 
-/// Throw on a failed telemetry send so callers cannot report discarded readings as successful dispatches.
-static void dispatch_telemetry(nst::Nst *publisher)
+/// Throw on a failed telemetry send so callers cannot report discarded readings as successful dispatches,
+/// unless the caller tolerates failures, in which case report them.
+static bool dispatch_telemetry(nst::Nst *publisher, bool tolerate_failure = false)
 {
     // Reject dropped telemetry before counting a dispatch or reporting a successful run.
-    if(!publisher->Dispatch())
+    if(publisher->Dispatch())
+        return true;
+    if(!tolerate_failure)
         throw std::runtime_error("telemetry dispatch failed");
+    return false;
 }
 
+
+/// Send the manifest; with tolerate_failure, report a disconnected peer instead of throwing.
+static bool dispatch_manifest(nst::Nst *publisher, bool tolerate_failure)
+{
+    if(!tolerate_failure)
+    {
+        publisher->DispatchManifest();
+        return true;
+    }
+    try
+    {
+        publisher->DispatchManifest();
+        return true;
+    }
+    catch(const std::system_error &)
+    {
+        return false;
+    }
+}
+
+
+/// Pick the variant alternative that matches each precision so AddValue selects the right on-wire type.
+nst::Reading::Precision make_value(nst::Nst::Precision p, uint32_t i)
+{
+    switch(p)
+    {
+    case nst::Nst::Precision::INT16:
+        return static_cast<int16_t>(-1000 + static_cast<int>(i));
+    case nst::Nst::Precision::UINT16:
+        return static_cast<uint16_t>(3000 + i);
+    case nst::Nst::Precision::INT32:
+        return static_cast<int32_t>(-100000 + static_cast<int>(i));
+    case nst::Nst::Precision::UINT32:
+        return static_cast<uint32_t>(100000 + i);
+    case nst::Nst::Precision::FLOAT32:
+        return 1.5f + static_cast<float>(i);
+    case nst::Nst::Precision::FLOAT64:
+        return 200.1 + static_cast<double>(i);
+    case nst::Nst::Precision::BYTE:
+        return static_cast<uint8_t>(100 + i);
+    case nst::Nst::Precision::BOOL:
+        return (i % 2) == 0;
+    case nst::Nst::Precision::INT64:
+        return int64_t{ -5000000000 } + i;
+    case nst::Nst::Precision::UINT64:
+        return uint64_t{ 5000000000 } + i;
+    default:
+        return static_cast<int32_t>(0);
+    }
+}
 
 /// Publish the typed correctness fixture and print expectations only after all dispatches succeed.
 void run_correctness(const app_config &cfg)
@@ -389,36 +632,6 @@ void run_correctness(const app_config &cfg)
     }
 
     dispatch_initial_manifest(nst.get());
-
-    // Pick the variant alternative that matches each precision so AddValue selects the right on-wire type.
-    auto make_value = [](nst::Nst::Precision p, uint32_t i) -> nst::Reading::Precision
-    {
-        switch(p)
-        {
-        case nst::Nst::Precision::INT16:
-            return static_cast<int16_t>(-1000 + static_cast<int>(i));
-        case nst::Nst::Precision::UINT16:
-            return static_cast<uint16_t>(3000 + i);
-        case nst::Nst::Precision::INT32:
-            return static_cast<int32_t>(-100000 + static_cast<int>(i));
-        case nst::Nst::Precision::UINT32:
-            return static_cast<uint32_t>(100000 + i);
-        case nst::Nst::Precision::FLOAT32:
-            return 1.5f + static_cast<float>(i);
-        case nst::Nst::Precision::FLOAT64:
-            return 200.1 + static_cast<double>(i);
-        case nst::Nst::Precision::BYTE:
-            return static_cast<uint8_t>(100 + i);
-        case nst::Nst::Precision::BOOL:
-            return (i % 2) == 0;
-        case nst::Nst::Precision::INT64:
-            return int64_t{ -5000000000 } + i;
-        case nst::Nst::Precision::UINT64:
-            return uint64_t{ 5000000000 } + i;
-        default:
-            return static_cast<int32_t>(0);
-        }
-    };
 
     std::vector<nst::Reading *> readings;
     readings.reserve(sensors.size());
@@ -512,15 +725,17 @@ void run_timed_burst(const app_config &cfg, uint64_t count, uint64_t manifest_ev
     nst::Reading *r = device->AcquireReading(sensor_id, nst::Nst::Precision::FLOAT64);
 
     uint64_t dispatches = 0;
+    uint64_t failed_dispatches = 0;
     uint64_t mid_manifest_datagrams = 0;
     auto nextManifest = std::chrono::steady_clock::now() + TCP_MANIFEST_INTERVAL;
     for(uint64_t i = 0; i < count; ++i)
     {
-        // Refresh TCP metadata after reconnects even when no iteration cadence was requested.
-        if((manifest_every > 0 && i > 0 && (i % manifest_every == 0)) || (cfg.transport == "tcp" && std::chrono::steady_clock::now() >= nextManifest))
+        // Refresh TCP metadata after reconnects even when no iteration cadence was requested; the worker refreshes it with --auto-send.
+        const bool tcp_refresh = cfg.transport == "tcp" && !cfg.auto_send && std::chrono::steady_clock::now() >= nextManifest;
+        if((manifest_every > 0 && i > 0 && (i % manifest_every == 0)) || tcp_refresh)
         {
-            nst->DispatchManifest();
-            ++mid_manifest_datagrams;
+            if(dispatch_manifest(nst.get(), cfg.continue_on_failure))
+                ++mid_manifest_datagrams;
             nextManifest = std::chrono::steady_clock::now() + TCP_MANIFEST_INTERVAL;
         }
         r->AddValue(static_cast<double>(i));
@@ -530,16 +745,31 @@ void run_timed_burst(const app_config &cfg, uint64_t count, uint64_t manifest_ev
             std::cout << fmt::format("latency_send seq={} send_ns={}\n", i, send_ns);
             std::cout.flush();
         }
-        dispatch_telemetry(nst.get());
-        ++dispatches;
+        if(!cfg.auto_send)
+        {
+            if(dispatch_telemetry(nst.get(), cfg.continue_on_failure))
+                ++dispatches;
+            else
+                ++failed_dispatches;
+        }
         if(cfg.mode == "burst" && cfg.rate.has_value())
             std::this_thread::sleep_for(std::chrono::duration<double>(1.0 / static_cast<double>(*cfg.rate)));
+    }
+    if(cfg.auto_send)
+    {
+        // The worker sends buffered telemetry within its interval; it does not flush at shutdown.
+        std::this_thread::sleep_for(std::chrono::milliseconds(3 * kAutoTelemetryIntervalMs));
+        device->ReleaseReading(r);
+        std::cout << fmt::format("nstigator_auto_send_values={}\n", count);
+        return;
     }
     device->ReleaseReading(r);
 
     constexpr uint64_t kLeadManifest = 1;
     const auto expected_total = kLeadManifest + mid_manifest_datagrams + dispatches;
 
+    if(cfg.continue_on_failure)
+        std::cout << fmt::format("nstigator_failed_dispatches={}\n", failed_dispatches);
     if(throughput_case_id.has_value())
         std::cout << fmt::format("nstigator_throughput_case={}\n", *throughput_case_id);
     std::cout << fmt::format("nstigator_throughput_kind={}\n", manifest_every > 0 ? "metadata" : "payload");
@@ -577,6 +807,7 @@ void run_soak(const app_config &cfg)
     const auto end = std::chrono::steady_clock::now() + std::chrono::seconds(cfg.soak_seconds);
 
     uint64_t dispatches = 0;
+    uint64_t failed_dispatches = 0;
     uint64_t mid_manifest_datagrams = 0;
     uint64_t iter = 0;
     auto nextManifest = std::chrono::steady_clock::now() + TCP_MANIFEST_INTERVAL;
@@ -586,13 +817,15 @@ void run_soak(const app_config &cfg)
         // Refresh TCP metadata after reconnects even when no iteration cadence was requested.
         if((cfg.soak_manifest_every > 0 && iter > 0 && (iter % cfg.soak_manifest_every == 0)) || (cfg.transport == "tcp" && iter_start >= nextManifest))
         {
-            nst->DispatchManifest();
-            ++mid_manifest_datagrams;
+            if(dispatch_manifest(nst.get(), cfg.continue_on_failure))
+                ++mid_manifest_datagrams;
             nextManifest = std::chrono::steady_clock::now() + TCP_MANIFEST_INTERVAL;
         }
         r->AddValue(static_cast<double>(iter & 0xffff));
-        dispatch_telemetry(nst.get());
-        ++dispatches;
+        if(dispatch_telemetry(nst.get(), cfg.continue_on_failure))
+            ++dispatches;
+        else
+            ++failed_dispatches;
         ++iter;
         const auto next = iter_start + std::chrono::duration_cast<std::chrono::steady_clock::duration>(interval);
         std::this_thread::sleep_until(next);
@@ -602,10 +835,146 @@ void run_soak(const app_config &cfg)
     constexpr uint64_t kLeadManifest = 1;
     const uint64_t metadata_dgrams = kLeadManifest + mid_manifest_datagrams;
     const uint64_t expected_total = metadata_dgrams + dispatches;
+    if(cfg.continue_on_failure)
+        std::cout << fmt::format("nstigator_failed_dispatches={}\n", failed_dispatches);
     std::cout << fmt::format("nstigator_metadata_datagrams={}\n", metadata_dgrams);
     std::cout << fmt::format("nstigator_mid_manifest_datagrams={}\n", mid_manifest_datagrams);
     std::cout << fmt::format("nstigator_payload_dispatches={}\n", dispatches);
     std::cout << fmt::format("nstigator_expected_total_datagrams={}\n", expected_total);
+}
+
+/// Add one FLOAT64 sensor whose device detail names its device, so a receiver can tell devices apart.
+void add_float64_sensor(nst::Device *device, int32_t sensor_id, const char *model)
+{
+    nst::SensorInfo info;
+    info.sensor_id = sensor_id;
+    info.unit = nst::PLDMSensorUnits::Watts;
+    info.device_detail = nst::DeviceDetail{ "QA", "", "", model, "", "", "" };
+    device->AddSensor(std::move(info));
+}
+
+/// Add one value to a new reading of a sensor; the caller releases the reading after dispatch.
+nst::Reading *add_float64_value(nst::Device *device, int32_t sensor_id, double value)
+{
+    nst::Reading *reading = device->AcquireReading(sensor_id, nst::Nst::Precision::FLOAT64);
+    reading->AddValue(value);
+    return reading;
+}
+
+/// Exercise device identity: two devices sharing signed boundary sensor IDs, a composite manifest,
+/// an interval reading, a partial manifest for a late sensor, and a manifest after RemoveDevice.
+void run_devices(const app_config &cfg)
+{
+    static constexpr std::array<int32_t, 4> kSharedIds = { 0, -1, std::numeric_limits<int32_t>::min(), std::numeric_limits<int32_t>::max() };
+    constexpr int32_t kIntervalSensor = 42;
+    constexpr int32_t kLateSensor = 7;
+    constexpr uint16_t kIntervalMs = 250;
+
+    auto nst = make_nst(cfg);
+    nst::Device *first = nst->AddDevice(nst::IANA_NVIDIA_ID, kDeviceSchemaId, 1);
+    nst::Device *second = nst->AddDevice(nst::IANA_NVIDIA_ID, kDeviceSchemaId, 2);
+    for(const int32_t id : kSharedIds)
+    {
+        add_float64_sensor(first, id, "DeviceOne");
+        add_float64_sensor(second, id, "DeviceTwo");
+    }
+    add_float64_sensor(first, kIntervalSensor, "DeviceOne");
+    dispatch_initial_manifest(nst.get());
+
+    // Values identify the device: 10.5.. on the first device and 20.5.. on the second.
+    std::vector<std::pair<nst::Device *, nst::Reading *>> readings;
+    for(size_t k = 0; k < kSharedIds.size(); ++k)
+    {
+        readings.emplace_back(first, add_float64_value(first, kSharedIds[k], 10.5 + static_cast<double>(k)));
+        readings.emplace_back(second, add_float64_value(second, kSharedIds[k], 20.5 + static_cast<double>(k)));
+    }
+    nst::Reading *interval = first->AcquireReading(kIntervalSensor, nst::Nst::Precision::FLOAT64, kIntervalMs);
+    for(const double value : { 1.25, 2.25, 3.25 })
+        interval->AddValue(value);
+    readings.emplace_back(first, interval);
+    dispatch_telemetry(nst.get());
+    for(const auto &[device, reading] : readings)
+        device->ReleaseReading(reading);
+
+    // Announce a sensor added after the full manifest without resending the rest.
+    add_float64_sensor(second, kLateSensor, "DeviceTwo");
+    second->DispatchSensorManifest(&kLateSensor, 1);
+
+    // After removal only the second device remains in the manifest and the telemetry.
+    nst->RemoveDevice(first);
+    nst->DispatchManifest();
+    nst::Reading *late = add_float64_value(second, kLateSensor, 77.5);
+    dispatch_telemetry(nst.get());
+    second->ReleaseReading(late);
+
+    std::cout << fmt::format("nstigator_devices_full_manifest_sensors={}\n", 2 * kSharedIds.size() + 1);
+    std::cout << fmt::format("nstigator_devices_final_manifest_sensors={}\n", kSharedIds.size() + 1);
+    std::cout << "nstigator_devices_manifest_payloads=3\n";
+    std::cout << "nstigator_devices_timeseries_payloads=3\n";
+    std::cout << "nstigator_devices_expected_total_payloads=6\n";
+}
+
+/// Print each knob request and accept positive limits.
+nst::PowerKnobCallback print_knob(std::string_view kind)
+{
+    return [kind](const nst::DeviceLocator &device, float watts)
+    {
+        const bool valid = watts > 0.0F;
+        std::cout << fmt::format("nstigator_actuation kind={} locator={:02x}:{} watts={:.1f} status={}\n", kind, fmt::join(device.uuid, ""), device.index, watts, valid ? "OK" : "INVALID_VALUE")
+                  << std::flush;
+        return valid ? nst::ActuationStatus::OK : nst::ActuationStatus::INVALID_VALUE;
+    };
+}
+
+nst::DeviceLocator make_locator(uint8_t fill, uint32_t index)
+{
+    nst::DeviceLocator device{ {}, index };
+    device.uuid.fill(fill);
+    return device;
+}
+
+/// Announce a CPU knob (c0..c0:0) and two GPU knobs (a0..a0:0 and :1) on the actuation channel until
+/// --seconds elapse or SIGINT/SIGTERM.
+void run_actuation(const app_config &cfg)
+{
+    auto nst = nst::Nst::Create();
+    nst::Device *device = nst->AddDevice(nst::IANA_NVIDIA_ID, kDeviceSchemaId, cfg.device_id);
+    device->SetPowerKnobs(nst::KnobType::CPU_POWER, { make_locator(0xC0, 0) }, print_knob("CPU"));
+    device->SetPowerKnobs(nst::KnobType::GPU_POWER, { make_locator(0xA0, 0), make_locator(0xA0, 1) }, print_knob("GPU"));
+    std::signal(SIGINT, nstigator_on_signal);
+    std::signal(SIGTERM, nstigator_on_signal);
+    nst->SetConfig(nst::ConfigKey::ACTUATION_ENDPOINT_URL, endpoint_url(cfg, "tcp"));
+    std::cout << fmt::format("nstigator_actuation_ready device_id={}\n", cfg.device_id) << std::flush;
+    const auto end = std::chrono::steady_clock::now() + std::chrono::seconds(cfg.soak_seconds);
+    while(!g_nstigator_stop.load(std::memory_order_relaxed) && std::chrono::steady_clock::now() < end)
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+}
+
+/// Resolve one sensor through the schema database, announce it, and send one reading of its type.
+void run_schema(const app_config &cfg)
+{
+    auto nst = make_nst(cfg);
+    nst->SetSchemaDatabase(nst::SchemaDatabase::Load(cfg.schema_db));
+    nst::Device *device = nst->AddDevice(nst::IANA_NVIDIA_ID, kHmcSchemaId, kDeviceId);
+    const auto sensor = device->FindSensor(cfg.instance, cfg.sensor);
+    if(!sensor)
+        throw std::runtime_error(fmt::format("no active sensor '{}' at instance '{}'", cfg.sensor, cfg.instance));
+
+    nst::SensorInfo info;
+    info.sensor_id = sensor->sensor_id;
+    info.unit = sensor->unit;
+    info.device_detail = nst::DeviceDetail{ "QA", "", "", "SchemaProbe", "", "", "" };
+    device->AddSensor(std::move(info));
+    dispatch_initial_manifest(nst.get());
+
+    nst::Reading *reading = device->AcquireReading(sensor->sensor_id, sensor->precision);
+    reading->AddValue(make_value(sensor->precision, 0));
+    dispatch_telemetry(nst.get());
+    device->ReleaseReading(reading);
+
+    std::cout << fmt::format("nstigator_schema_sensor_id=0x{:08x}\n", static_cast<uint32_t>(sensor->sensor_id));
+    std::cout << fmt::format("nstigator_schema_precision={}\n", static_cast<int>(sensor->precision));
+    std::cout << fmt::format("nstigator_schema_manifest_json_bytes={}\n", nst->GetSensorManifestJson().size());
 }
 
 } // namespace
@@ -647,6 +1016,12 @@ int main(int argc, char *argv[])
             run_burst_or_loss(cfg, true);
         else if(cfg.mode == "soak")
             run_soak(cfg);
+        else if(cfg.mode == "devices")
+            run_devices(cfg);
+        else if(cfg.mode == "actuation")
+            run_actuation(cfg);
+        else if(cfg.mode == "schema")
+            run_schema(cfg);
         else
         {
             print_usage(argv[0]);

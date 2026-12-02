@@ -14,9 +14,9 @@ Sample programs showing how to use the libnst APIs live in
 
 | Tool | Purpose |
 | ------ | --------- |
-| [`actuate`](actuate/README.md) | Minimal actuation controller: prints announcements and sends one actuation request. |
+| [`actuate`](actuate/README.md) | Minimal actuation controller: prints announcements and sends one actuation request (`libnst_qa`). |
 | [`gateway`](gateway/README.md) | UDP multiplexer and command-line showcase for `libnst_gateway`. |
-| [`nstener`](nstener/README.md) | UDP, TCP, or QUIC listener that decodes and prints NST wire-format payloads. |
+| [`nstener`](nstener/README.md) | UDP, TCP, or QUIC receiver, listening or connecting, that decodes and prints NST wire-format payloads. |
 | [`nstigator`](nstigator/README.md) | Traffic generator for the functional QA E2E scripts (`libnst_qa`). |
 | [`nstoscope`](nstoscope/README.md) | NVML telemetry publisher daemon (vendored); needs CUDA/NVML. |
 

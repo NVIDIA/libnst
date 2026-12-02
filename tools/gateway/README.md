@@ -37,8 +37,8 @@ with `cmake --build . --target run_gateway_integration_test`.
 
 ```text
 gateway --output|-o URI \
-      (--input|-i HOST:PORT | --tcp-input TCP_URI) \
-      [(--input|-i HOST:PORT | --tcp-input TCP_URI) ...] \
+      (--input|-i HOST:PORT|INPUT_URI | --tcp-input TCP_URI) \
+      [(--input|-i HOST:PORT|INPUT_URI | --tcp-input TCP_URI) ...] \
       [--udp-receive-buffer-size BYTES] \
       [--system-uuid UUID] \
       [--quic-mode stream|datagram] \
@@ -48,12 +48,19 @@ gateway --output|-o URI \
       [--debug]
 ```
 
-`URI` must be `udp://HOST:PORT` or `quic://HOST:PORT`. An empty input host binds
-all available interfaces. IPv6 addresses must be bracketed and should be quoted
-in the shell. Ports are decimal values from 1 through 65535.
-`--input` is UDP. `--tcp-input` is TCP and takes a URI with the `listen` flag,
-such as `tcp://:10002?listen`; an empty URI host binds all interfaces. The URI
-accepts the listen-role [TCP endpoint options](../../README.md#tcp-endpoints).
+`URI` is `udp://HOST:PORT`, `quic://HOST:PORT`, which connects to its peer, or
+`quic://[HOST]:PORT?listen&cert=...&key=...`, which makes the gateway the QUIC
+server its peers connect to. A `quic://` URI also takes libnst's `mode` key and
+the percent-encoded `ca`, `cert`, `key`, and `server_name` values. An empty
+input host binds all available interfaces. IPv6 addresses must be bracketed
+and should be quoted in the shell.
+Ports are decimal values from 1 through 65535.
+`--input HOST:PORT` is UDP. `--input` also takes an input URI, passed unchanged
+to `nst_gateway_add_input_uri()`: `udp://[HOST]:PORT?listen`,
+`tcp://[HOST]:PORT?listen` to accept connections, or `tcp://HOST:PORT` to
+connect to a libnst instance that listens. `--tcp-input` takes only `tcp://`
+URIs, in either role; an empty URI host binds all interfaces. TCP URIs accept
+the [TCP endpoint options](../../README.md#tcp-endpoints) of their role.
 Quote URIs that contain `&`. Each TCP connection carries one NST container per
 direction: the sender and the gateway each send a 4-byte container header, then
 the sender sends payload records for as long as the connection lasts. By default
@@ -105,6 +112,11 @@ gateway --debug \
 gateway --output udp://127.0.0.1:9091 \
       --input 127.0.0.1:10001 \
       --tcp-input 'tcp://127.0.0.1:10002?listen&keepalive_idle_s=5'
+
+# Every connection reversed: the collector connects to the gateway, and the
+# gateway connects to a libnst host listening on tcp://:10002?listen
+gateway --output 'quic://:9091?listen&cert=server.pem&key=server.key' \
+      --input tcp://192.0.2.20:10002
 ```
 
 QUIC defaults to `--quic-mode stream`. Select `--quic-mode datagram` for
@@ -112,7 +124,8 @@ datagram output. Mode options require a `quic://` output URI; there is no
 automatic fallback between modes.
 
 In stream mode the gateway also forwards actuation. libnst hosts point their
-actuation URL at a `--tcp-input` and announce their knobs there. The QUIC peer
+actuation URL at a listening TCP input, or listen on it for a connecting TCP
+input, and announce their knobs once connected. The QUIC peer
 sends `ActuationRequest` payloads back on the stream. The gateway completes each
 knob's locator from the announcement, so a request may give either the `uuid`
 (any nonzero value) or the `index` (with an all-zero `uuid`). It then forwards
@@ -161,9 +174,10 @@ either address family.
 
 For QUIC, the gateway uses fixed ALPN `nst-quic-v1` and mandatory server
 certificate verification. Empty `--quic-ca` and `--quic-server-name` values use
-system trust and the URI host. A nonempty `--quic-ca` replaces the system trust
-roots rather than augmenting them. The client certificate and key options must
-be provided together for mutual TLS. TLS options are rejected for UDP output.
+system trust and the URI host. Each TLS flag overrides only its corresponding
+URI setting. A nonempty `--quic-ca` replaces the system trust roots. Supply
+both a certificate and key through the URI or flags for mutual TLS. TLS options
+are rejected for UDP output.
 
 Stream mode uses one persistent bidirectional stream per connection. It sends
 one NST container header when the stream starts, then one payload record per

@@ -1,6 +1,8 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
+#include <algorithm>
+#include <array>
 #include <atomic>
 #include <cerrno>
 #include <csignal>
@@ -12,11 +14,12 @@
 #include <string_view>
 #include <system_error>
 #include <thread>
+#include <utility>
 #include <vector>
 #include "cli.h"
 #include "nst_gateway.h"
-#ifdef NST_ENABLE_STATISTICS
-#include <array>
+#ifndef NST_DISABLE_QUIC
+#include "uri.h"
 #endif
 
 namespace
@@ -73,9 +76,43 @@ std::string error_detail(nst_gateway_t *gateway, nst_gateway_status_t status)
     return detail;
 }
 
+#ifndef NST_DISABLE_QUIC
+std::string quic_output_with_tls_overrides(const nst::gateway_cli::Config &config, std::string query)
+{
+    for(const auto &[key, value] : config.quic_tls_overrides)
+    {
+        const std::string prefix = std::string(key) + '=';
+        const std::string replacement = prefix + nst::network::percent_encode(value);
+        const auto options = nst::network::split_query(query);
+        const auto existing = std::find_if(options.begin(), options.end(), [&prefix](std::string_view option) { return option.substr(0, prefix.size()) == prefix; });
+        if(existing != options.end())
+            query.replace(existing->data() - query.data(), existing->size(), replacement);
+        else
+        {
+            if(!query.empty())
+                query += '&';
+            query += replacement;
+        }
+    }
+    return config.output_uri.substr(0, config.output_uri.find('?')) + '?' + query;
+}
+#endif
+
 bool apply_configuration(nst_gateway_t *gateway, const nst::gateway_cli::Config &config)
 {
-    nst_gateway_status_t status = nst_gateway_set_output_uri(gateway, config.output_uri.c_str());
+    std::string output_uri = config.output_uri;
+#ifndef NST_DISABLE_QUIC
+    bool tls_on_udp_output = false;
+    if(!config.quic_tls_overrides.empty())
+    {
+        auto parsed = nst::network::parse_uri(output_uri);
+        if(parsed && parsed.uri.scheme == "quic")
+            output_uri = quic_output_with_tls_overrides(config, std::move(parsed.uri.query));
+        else if(parsed && parsed.uri.scheme == "udp")
+            tls_on_udp_output = true;
+    }
+#endif
+    nst_gateway_status_t status = nst_gateway_set_output_uri(gateway, output_uri.c_str());
     if(status != NST_GATEWAY_STATUS_OK)
     {
         std::cerr << "gateway: error: " << error_detail(gateway, status) << '\n';
@@ -93,14 +130,10 @@ bool apply_configuration(nst_gateway_t *gateway, const nst::gateway_cli::Config 
         }
     }
 
-    if(config.quic_tls_configured)
+    if(tls_on_udp_output)
     {
-        status = nst_gateway_set_quic_tls(gateway, config.quic_ca_path.c_str(), config.quic_client_certificate_path.c_str(), config.quic_client_key_path.c_str(), config.quic_server_name.c_str());
-        if(status != NST_GATEWAY_STATUS_OK)
-        {
-            std::cerr << "gateway: error: " << error_detail(gateway, status) << '\n';
-            return false;
-        }
+        std::cerr << "gateway: error: QUIC TLS configuration cannot be used with a UDP output\n";
+        return false;
     }
 #endif
 
@@ -126,7 +159,12 @@ bool apply_configuration(nst_gateway_t *gateway, const nst::gateway_cli::Config 
 
     for(const auto &input : config.inputs)
     {
-        status = input.tcp ? nst_gateway_add_tcp_input(gateway, input.uri.c_str()) : nst_gateway_add_input(gateway, input.host.c_str(), input.port);
+        if(input.tcp)
+            status = nst_gateway_add_tcp_input(gateway, input.uri.c_str());
+        else if(!input.uri.empty())
+            status = nst_gateway_add_input_uri(gateway, input.uri.c_str());
+        else
+            status = nst_gateway_add_input(gateway, input.host.c_str(), input.port);
         if(status != NST_GATEWAY_STATUS_OK)
         {
             std::cerr << "gateway: error: " << error_detail(gateway, status) << '\n';

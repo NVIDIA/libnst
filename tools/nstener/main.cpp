@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -10,6 +11,7 @@
 #include <cstring>
 #include <flatbuffers/flatbuffers.h>
 #include <fmt/format.h>
+#include <fmt/ranges.h>
 #include <iostream>
 #include <limits>
 #include <mutex>
@@ -107,7 +109,7 @@ const protocol::Timeseries *verified_timeseries(const AlignedPayloadView &view)
 }
 
 void handle_payload(uint32_t iana_id, uint32_t payload_type_id, const uint8_t *payload, uint16_t payload_size, counters &c, const output_options &out, uint64_t recv_mono_ns);
-void run_receiver(const std::string &uri, const output_options &out, counters &counts);
+void run_receiver(const std::string &uri, const output_options &out, counters &counts, bool connect);
 void print_summary(const counters &counts);
 
 }
@@ -123,7 +125,9 @@ int main(int argc, char *argv[])
     std::string client_ca;
     std::string quic_mode = "datagram";
     bool quic_mode_given = false;
+    std::string server_name;
 #endif
+    bool connect = false;
     nst::output_options out{};
 
     auto usage = [&]
@@ -135,12 +139,15 @@ int main(int argc, char *argv[])
            << "  --host | -b <bind_address>  Bind to address (default: 0.0.0.0)" << std::endl
 #ifndef NST_DISABLE_QUIC
            << "  --transport <udp|tcp|quic>  Transport protocol (default: udp)" << std::endl
-           << "  --cert <file>               PEM server certificate (required for quic)" << std::endl
-           << "  --key <file>                PEM server private key (required for quic)" << std::endl
-           << "  --ca <file>                 CA file; require a QUIC client certificate" << std::endl
+           << "  --connect                   tcp or quic: connect to a listening publisher at --host and --port" << std::endl
+           << "  --cert <file>               PEM certificate (required to listen with quic)" << std::endl
+           << "  --key <file>                PEM private key (required to listen with quic)" << std::endl
+           << "  --ca <file>                 CA file; listening: require a QUIC client certificate, connecting: verify the server" << std::endl
+           << "  --server-name <name>        quic --connect: TLS server name (default: the host)" << std::endl
            << "  --quic-mode <mode>          datagram or stream (default: datagram)" << std::endl
 #else
            << "  --transport <udp|tcp>       Transport protocol (default: udp)" << std::endl
+           << "  --connect                   tcp: connect to a listening publisher at --host and --port" << std::endl
 #endif
            << "  --summary | -q              Suppress per-payload decode output (counters still updated)" << std::endl
            << "  --print-timestamps | -t     With timeseries, emit latency_recv lines" << std::endl
@@ -219,7 +226,7 @@ int main(int argc, char *argv[])
             i += 2;
         }
 #ifndef NST_DISABLE_QUIC
-        else if(arg == "--cert" || arg == "--key" || arg == "--ca" || arg == "--quic-mode")
+        else if(arg == "--cert" || arg == "--key" || arg == "--ca" || arg == "--quic-mode" || arg == "--server-name")
         {
             if(i + 1 >= argc)
             {
@@ -233,6 +240,8 @@ int main(int argc, char *argv[])
                 private_key = value;
             else if(arg == "--ca")
                 client_ca = value;
+            else if(arg == "--server-name")
+                server_name = value;
             else
             {
                 quic_mode = value;
@@ -241,6 +250,11 @@ int main(int argc, char *argv[])
             i += 2;
         }
 #endif
+        else if(arg == "--connect")
+        {
+            connect = true;
+            ++i;
+        }
         else if(arg == "--summary" || arg == "-q")
         {
             out.summary = true;
@@ -264,13 +278,24 @@ int main(int argc, char *argv[])
         }
     }
 
+    if(connect && transport == "udp")
+    {
+        std::cerr << "error: --connect requires --transport tcp or quic\n";
+        return 1;
+    }
 #ifndef NST_DISABLE_QUIC
-    const bool quic_material = !certificate.empty() || !private_key.empty() || !client_ca.empty() || quic_mode_given;
+    const bool quic_material = !certificate.empty() || !private_key.empty() || !client_ca.empty() || !server_name.empty() || quic_mode_given;
     if(transport == "quic")
     {
-        if(certificate.empty() || private_key.empty())
+        // A listener needs a server certificate; a connecting client's certificate is optional (mutual TLS).
+        if((!connect && (certificate.empty() || private_key.empty())) || certificate.empty() != private_key.empty())
         {
-            std::cerr << "error: quic requires --cert and --key\n";
+            std::cerr << "error: quic requires --cert and --key, which are optional together with --connect\n";
+            return 1;
+        }
+        if(!connect && !server_name.empty())
+        {
+            std::cerr << "error: --server-name requires --connect\n";
             return 1;
         }
         if(quic_mode != "datagram" && quic_mode != "stream")
@@ -281,7 +306,7 @@ int main(int argc, char *argv[])
     }
     else if(quic_material)
     {
-        std::cerr << "error: --cert, --key, --ca, and --quic-mode require --transport quic\n";
+        std::cerr << "error: --cert, --key, --ca, --server-name, and --quic-mode require --transport quic\n";
         return 1;
     }
 #endif
@@ -289,22 +314,34 @@ int main(int argc, char *argv[])
     nst::counters counts;
     try
     {
-        // Bracket IPv6 literals when constructing the listening URI.
+        // Bracket IPv6 literals when constructing the URI.
         const std::string host = bind_host.find(':') != std::string::npos && bind_host.front() != '[' ? "[" + bind_host + "]" : bind_host;
+        std::vector<std::string> query;
+        if(!connect)
+            query.emplace_back("listen");
         // Collect concurrent TCP producers without inheriting the publisher's single-collector policy.
-        std::string query = transport == "tcp" ? "listen&max_clients=256&when_full=reject" : "listen";
+        if(transport == "tcp" && !connect)
+            query.insert(query.end(), { "max_clients=256", "when_full=reject" });
 #ifndef NST_DISABLE_QUIC
         if(transport == "quic")
         {
-            // TLS file paths are query values, so they must be percent-encoded.
-            query = fmt::format("listen&cert={}&key={}", nst::network::percent_encode(certificate), nst::network::percent_encode(private_key));
-            if(!client_ca.empty())
-                query += "&ca=" + nst::network::percent_encode(client_ca);
+            // TLS file paths and names are query values, so they must be percent-encoded.
+            for(const auto &[name, value] : {
+                    std::pair{ "cert",        &certificate },
+                    std::pair{ "key",         &private_key },
+                    std::pair{ "ca",          &client_ca   },
+                    std::pair{ "server_name", &server_name }
+            })
+            {
+                if(!value->empty())
+                    query.push_back(fmt::format("{}={}", name, nst::network::percent_encode(*value)));
+            }
             if(quic_mode == "stream")
-                query += "&mode=stream";
+                query.emplace_back("mode=stream");
         }
 #endif
-        nst::run_receiver(fmt::format("{}://{}:{}?{}", transport, host, port, query), out, counts);
+        const std::string uri = fmt::format("{}://{}:{}", transport, host, port);
+        nst::run_receiver(query.empty() ? uri : fmt::format("{}?{}", uri, fmt::join(query, "&")), out, counts, connect);
     }
     catch(const std::exception &error)
     {
@@ -319,8 +356,8 @@ int main(int argc, char *argv[])
 namespace nst
 {
 
-/// Run a listening transport until SIGINT or worker failure; join callbacks before returning or rethrowing.
-void run_receiver(const std::string &uri, const output_options &out, counters &counts)
+/// Run a listening or connecting transport until SIGINT or worker failure; join callbacks before returning or rethrowing.
+void run_receiver(const std::string &uri, const output_options &out, counters &counts, bool connect)
 {
     // Keep worker failures synchronized with the main thread's shutdown wait.
     std::mutex failureMutex;
@@ -364,7 +401,7 @@ void run_receiver(const std::string &uri, const output_options &out, counters &c
     {
         // Keep the startup message together with concurrent receive output.
         std::scoped_lock lock(outputMutex);
-        std::cout << fmt::format("nstener listening on {}\n--Press Ctrl-C to stop--\n", uri);
+        std::cout << fmt::format("nstener {} {}\n--Press Ctrl-C to stop--\n", connect ? "connecting to" : "listening on", uri);
         std::cout.flush();
     }
     {
@@ -404,6 +441,16 @@ void print_summary(const counters &counts)
 std::string format_sensor_id(int32_t sid)
 {
     return fmt::format("0x{:08x}", static_cast<uint32_t>(sid));
+}
+
+/// Print a DeviceURN as its 16 little-endian wire bytes in hex, as actuate prints device URNs.
+std::string format_device_urn(const protocol::DeviceURN *urn)
+{
+    if(!urn)
+        return "(none)";
+    std::array<uint8_t, sizeof(protocol::DeviceURN)> bytes{};
+    std::memcpy(bytes.data(), urn, bytes.size());
+    return fmt::format("{:02x}", fmt::join(bytes, ""));
 }
 
 std::string hex_preview(const uint8_t *p, size_t n)
@@ -540,6 +587,8 @@ void print_instance_array_summary(const ArrayT *a, const char *value_type_label)
     if(ir->values()->size() > lim)
         std::cout << ", ...";
     std::cout << '\n';
+    if(ir->interval_ms() != 0)
+        std::cout << fmt::format("    first_instance_interval_ms: {}\n", ir->interval_ms());
 }
 
 void print_instance_summary(const nst::protocol::Reading *r)
@@ -758,7 +807,7 @@ void print_timeseries(const protocol::Timeseries *ts)
         std::cout << "  Timeseries: readings=null\n";
         return;
     }
-    std::cout << fmt::format("  Timeseries: {} reading(s)\n", readings->size());
+    std::cout << fmt::format("  Timeseries: {} reading(s) device_urn={}\n", readings->size(), format_device_urn(ts->device_uuidv8()));
     for(flatbuffers::uoffset_t ri = 0; ri < readings->size(); ++ri)
     {
         const auto *r = readings->Get(ri);
@@ -793,7 +842,7 @@ void print_sensor_manifest(const uint8_t *payload, size_t payload_size)
         const auto *s = sensors->Get(si);
         if(!s)
             continue;
-        std::cout << fmt::format("  Sensor [{}] sensor_id={}\n", si, format_sensor_id(s->sensor_id()));
+        std::cout << fmt::format("  Sensor [{}] sensor_id={} device_urn={}\n", si, format_sensor_id(s->sensor_id()), format_device_urn(s->device_uuidv8()));
         switch(s->unit_type())
         {
         default:
