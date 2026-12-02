@@ -35,5 +35,6 @@ std::string last_tcp_input();
 std::string last_udp_host();
 uint16_t last_udp_port();
 std::string last_ca_path();
+std::string last_client_certificate_path();
 int last_quic_mode();
 }

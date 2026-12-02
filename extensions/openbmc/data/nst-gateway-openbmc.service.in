@@ -3,7 +3,7 @@ Description=NST gateway (OpenBMC extension)
 # Every exit path of the daemon ends in a restart (see Restart=); never rate-limit it.
 StartLimitIntervalSec=0
 Documentation=file://@CMAKE_INSTALL_FULL_DOCDIR@/openbmc/README.md
-After=network.target dbus.service xyz.openbmc_project.Settings.service phosphor-certificate-manager@tls-client-trust.service
+After=network.target dbus.service xyz.openbmc_project.Settings.service phosphor-certificate-manager@nvidiaTlsClientTrust.service phosphor-certificate-manager@nvidiaNstClient.service
 Wants=xyz.openbmc_project.Settings.service
 
 [Service]

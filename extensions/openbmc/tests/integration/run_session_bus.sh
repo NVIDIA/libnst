@@ -2,16 +2,22 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 # Integration: the real daemon on a private session bus with a fake settings
-# object (the five properties of xyz.openbmc_project.Telemetry.Nst). Checks the
-# published object against contract.json (the participant interface and nothing
-# else), then unreadable settings at start -> enable with no certificate
+# service hosting the channel objects (telemetry, actuation and ingress under
+# the root path; fake_settings.py "split"). Checks the published object against
+# contract.json (the participant interface and nothing else), then unreadable
+# settings at start -> enable with no certificate
 # authority (Failed/InvalidConfiguration) -> the Truststore appears with a CA
 # (fake_truststore.py) -> port change -> burst -> failed read retried ->
 # idempotent write -> ingress port busy (Failed/IngressUnavailable, clears on
 # the retry) -> Transport UDP and QUICDatagram not supported -> QUIC stream with
 # actuation -> CA installed and deleted, the last CA deleted and installed
 # again, failed reads, three CAs, rotation, replace -> telemetry off -> both
-# off -> SIGTERM -> a retired extra_ca_file line and no Truststore configured in fresh daemons.
+# off -> SIGTERM -> a retired extra_ca_file line and no Truststore configured in
+# fresh daemons -> the ingress object winning over gateway.conf and handing back
+# -> a fresh daemon against a settings service without a telemetry object
+# (fake_settings.py "no-telemetry"): a failed read, nothing applied, retried,
+# read when the object appears -> the client certificate in a fresh daemon:
+# none, installed, written again, replaced, deleted.
 # The state is read through the participant interface: State (Stopped, Running,
 # Failed), Reason and Connected; the interface has no method and no other
 # property. The egress URI and the runner's reason are read from the daemon's
@@ -40,6 +46,10 @@ OBJ=$(python3 -c 'import json,sys;c=json.load(open(sys.argv[1]));print(c["dbus"]
 SETTINGS_BUS=xyz.openbmc_project.Settings
 SETTINGS_PATH=/xyz/openbmc_project/telemetry/nst
 SETTINGS_IFACE=xyz.openbmc_project.Telemetry.Nst
+# the channel objects hang under the root path and interface (gateway.conf keys) with fixed suffixes
+T_PATH=$SETTINGS_PATH/telemetry; T_IFACE=$SETTINGS_IFACE.Telemetry
+A_PATH=$SETTINGS_PATH/actuation; A_IFACE=$SETTINGS_IFACE.Actuation
+I_PATH=$SETTINGS_PATH/ingress;   I_IFACE=$SETTINGS_IFACE.Ingress
 TRUST_BUS=test.nst.Truststore
 TRUST_PATH=/test/nst/truststore
 TMP=$(mktemp -d)
@@ -78,7 +88,7 @@ NPID=$!
 for _ in $(seq 1 50); do [ -e "$TMP/notify.ready" ] && break; sleep 0.1; done
 [ -e "$TMP/notify.ready" ] || { echo "notify socket not created"; exit 1; }
 
-python3 "$HERE/fake_settings.py" "$SETTINGS_BUS" "$SETTINGS_PATH" "$SETTINGS_IFACE" > "$TMP/fake.log" 2>&1 &
+python3 "$HERE/fake_settings.py" "$SETTINGS_BUS" "$SETTINGS_PATH" "$SETTINGS_IFACE" split > "$TMP/fake.log" 2>&1 &
 FAKE=$!
 for _ in $(seq 1 20); do grep -q ready "$TMP/fake.log" 2>/dev/null && break; sleep 0.3; done
 grep -q ready "$TMP/fake.log" || { cat "$TMP/fake.log"; echo "fake settings did not start"; exit 1; }
@@ -111,9 +121,17 @@ wait_reason() { for _ in $(seq 1 "${2:-50}"); do [ "$(reason)" = "$1" ] && retur
 wait_egress() { for _ in $(seq 1 50); do [ "$(state)" = Running ] && [ "$(egress)" = "$1" ] && return 0; sleep 0.1; done; return 1; }
 # The interface carries no method: a call must be refused as unknown.
 expect_no_method() { out=$(busctl --user call "$NS" "$OBJ" "$IFACE" "$1" 2>&1) && { echo "method $1 must not exist on the participant interface"; exit 1; }; echo "$out" | grep -q "UnknownMethod\|Unknown method" || { echo "method $1: expected UnknownMethod, got: $out"; exit 1; }; }
-set_setting() { busctl --user set-property "$SETTINGS_BUS" "$SETTINGS_PATH" "$SETTINGS_IFACE" "$@"; }
-# test-only controls of fake_settings.py (FailGetAll, Invalidate, SetMany)
-fake_call() { busctl --user call "$SETTINGS_BUS" "$SETTINGS_PATH" org.nst.test.FakeSettings "$@"; }
+# A write in the vocabulary of the two switches, routed to the channel object that holds it: the egress and its
+# switch on the telemetry object, ActuationEnabled as the actuation object's Enabled.
+set_setting() {
+    case "$1" in
+    ActuationEnabled) shift; busctl --user set-property "$SETTINGS_BUS" "$A_PATH" "$A_IFACE" Enabled "$@" ;;
+    *) busctl --user set-property "$SETTINGS_BUS" "$T_PATH" "$T_IFACE" "$@" ;;
+    esac
+}
+set_ingress() { busctl --user set-property "$SETTINGS_BUS" "$I_PATH" "$I_IFACE" "$@"; }
+# test-only controls of fake_settings.py (FailGetAll, Invalidate, SetMany), on the telemetry object
+fake_call() { busctl --user call "$SETTINGS_BUS" "$T_PATH" org.nst.test.FakeSettings "$@"; }
 notified() { grep -q "$1" "$TMP/notify.log" 2>/dev/null; }
 
 # 0. startup with a settings object that cannot be read: the first two GetAll fail (the startup read and the one a
@@ -127,6 +145,7 @@ for _ in $(seq 1 30); do busctl --user get-property "$NS" "$OBJ" "$IFACE" State 
 expect Stopped "startup, settings object not readable"; expect_reason SettingsNotRead
 for _ in $(seq 1 30); do runner_said "settings object unavailable" && break; sleep 0.1; done
 runner_said "settings object unavailable" || { echo "the journal should say the settings object is unavailable"; cat "$TMP/daemon.log"; exit 1; }
+runner_said "GetAll on $T_PATH" || { echo "the failed read should name the telemetry object"; cat "$TMP/daemon.log"; exit 1; }
 [ "$(prop Name)" = "gateway" ] || { echo "Name should be gateway, got $(prop Name)"; exit 1; }
 [ "$(prop Connected)" = false ] || { echo "Connected should be false while Stopped"; exit 1; }
 # the retired names are gone from the wire: no Message, no Generation, no Apply()
@@ -153,7 +172,7 @@ python3 "$HERE/../contract/conformance.py" "$CONTRACT" "$NS" "$OBJ" --session
 #    configuration and the ingress is bound (the journal names the egress and the ingress). Transport, Address and
 #    Port are three writes: the settle time makes them one apply. Nothing listens on the collector port: the library
 #    connects in the background, the instance is Running with Connected false (the egress is retried).
-set_setting Transport s "xyz.openbmc_project.Telemetry.Nst.Transport.QUICStream"
+set_setting Transport s "$T_IFACE.Transport.QUICStream"
 set_setting Address s "127.0.0.1"
 set_setting Port q 9
 bundle() { grep -o "trust: $TMP/run/trust-[0-9a-f]*\.pem" "$TMP/daemon.log" | tail -n 1 | sed 's/^trust: //'; }
@@ -183,6 +202,7 @@ echo "trust bundle $B1 holds the Truststore CA"
 [ "$(egress)" = "quic://127.0.0.1:9" ] || { echo "the journal should name the egress quic://127.0.0.1:9, got '$(egress)'"; cat "$TMP/daemon.log"; exit 1; }
 [ "$(prop Connected)" = false ] || { echo "Connected should be false with no collector listening"; exit 1; }
 grep -q "udp ingress 127.0.0.1:47771" "$TMP/daemon.log" || { echo "daemon did not bind the UDP ingress 127.0.0.1:47771"; cat "$TMP/daemon.log"; exit 1; }
+grep -q "ingress 127.0.0.1:47771 from gateway.conf" "$TMP/daemon.log" || { echo "the journal should say the ingress came from gateway.conf (the ingress object is at its defaults)"; cat "$TMP/daemon.log"; exit 1; }
 grep -q "tcp ingress" "$TMP/daemon.log" && { echo "TCP actuation ingress opened although ActuationEnabled is false"; exit 1; }
 ss -lun 2>/dev/null | grep -q ":47771 " && echo "udp 47771 bound" || echo "note: ss did not show the port (container?)"
 
@@ -198,7 +218,7 @@ expect Running "after endpoint change"
 #     one fake-service call so that no pause between them (three busctl processes) can exceed the settle time and
 #     let an intermediate value apply; the fake emits one PropertiesChanged per write, back to back.
 A0=$(grep -c "gateway: ready" "$TMP/daemon.log")
-fake_call SetMany 'a{sv}' 3 Transport s "xyz.openbmc_project.Telemetry.Nst.Transport.QUICStream" Address s "127.0.0.1" Port q 49
+fake_call SetMany 'a{sv}' 3 Transport s "$T_IFACE.Transport.QUICStream" Address s "127.0.0.1" Port q 49
 wait_egress "quic://127.0.0.1:49" || true
 expect Running "after a burst of three endpoint writes"
 sleep 0.5 # past the settle time: a second apply would have landed by now
@@ -230,6 +250,32 @@ expect Running "after an idempotent write"
 R1=$(grep -c "gateway: ready" "$TMP/daemon.log")
 [ "$R1" = "$R0" ] || { echo "an idempotent write must not recreate the instance (ready lines $R0 -> $R1)"; cat "$TMP/daemon.log"; exit 1; }
 echo "idempotent write: instance kept (ready lines $R0)"
+
+# 2d'. the ingress object wins over gateway.conf when it has a value, field by field, and hands back when cleared:
+#      Port 47772 on the object -> the instance is recreated on 127.0.0.1:47772 (address still gateway.conf's), the
+#      journal names the mixed source; Address too -> both from the object; both cleared -> gateway.conf again, so the
+#      steps below (which hold and expect port 47771) run as before
+set_ingress Port q 47772
+for _ in $(seq 1 50); do grep -q "udp ingress 127.0.0.1:47772" "$TMP/daemon.log" 2>/dev/null && [ "$(state)" = Running ] && break; sleep 0.1; done
+expect Running "ingress port from the settings ingress object"
+grep -q "udp ingress 127.0.0.1:47772" "$TMP/daemon.log" || { echo "the ingress object's Port must win over gateway.conf udp_port"; cat "$TMP/daemon.log"; exit 1; }
+grep -q "ingress 127.0.0.1:47772 from address from gateway.conf, port from the settings ingress object" "$TMP/daemon.log" || { echo "the journal should name the source of each ingress field"; cat "$TMP/daemon.log"; exit 1; }
+set_ingress Address s 127.0.0.1
+for _ in $(seq 1 50); do grep -q "ingress 127.0.0.1:47772 from settings ingress object" "$TMP/daemon.log" 2>/dev/null && break; sleep 0.1; done
+grep -q "ingress 127.0.0.1:47772 from settings ingress object" "$TMP/daemon.log" || { echo "with Address and Port set the ingress object is the source"; cat "$TMP/daemon.log"; exit 1; }
+sleep 0.5 # the same bind twice is an idempotent write: no recreation is required, the state stays Running
+expect Running "ingress address and port from the settings ingress object"
+fake_ingress_reset() { busctl --user set-property "$SETTINGS_BUS" "$I_PATH" "$I_IFACE" Address s ""; busctl --user set-property "$SETTINGS_BUS" "$I_PATH" "$I_IFACE" Port q 0; }
+G0=$(grep -c "ingress 127.0.0.1:47771 from gateway.conf" "$TMP/daemon.log")
+U0=$(grep -c "udp ingress 127.0.0.1:47771" "$TMP/daemon.log") # binds on 47771 so far (steps 1, 2, 2b, 2c): the hand-back must add one
+fake_ingress_reset
+for _ in $(seq 1 50); do [ "$(grep -c "ingress 127.0.0.1:47771 from gateway.conf" "$TMP/daemon.log")" -gt "$G0" ] && [ "$(state)" = Running ] && break; sleep 0.1; done
+expect Running "ingress object cleared: gateway.conf again"
+[ "$(grep -c "ingress 127.0.0.1:47771 from gateway.conf" "$TMP/daemon.log")" -gt "$G0" ] || { echo "clearing the ingress object must hand the ingress back to gateway.conf"; cat "$TMP/daemon.log"; exit 1; }
+# the journal line is written before the runner acts: the proof of the hand-back is a new bind on 47771
+for _ in $(seq 1 50); do [ "$(grep -c "udp ingress 127.0.0.1:47771" "$TMP/daemon.log")" -gt "$U0" ] && break; sleep 0.1; done
+[ "$(grep -c "udp ingress 127.0.0.1:47771" "$TMP/daemon.log")" -gt "$U0" ] || { echo "clearing the ingress object must re-bind the UDP ingress on 127.0.0.1:47771"; cat "$TMP/daemon.log"; exit 1; }
+echo "ingress object: wins field by field, hands back to gateway.conf when cleared"
 
 # 2e. the ingress port taken by another process: the library cannot bind, the start fails and the participant reads
 #     Failed/IngressUnavailable (a failure of this participant, not of the egress). The runner retries by itself (2 s,
@@ -276,7 +322,7 @@ echo "unparsable Address: Failed/InvalidConfiguration, cleared by the settings c
 
 # 3. Transport UDP is not an egress of this gateway, with or without actuation -> Failed/TransportNotAllowed, the
 #    named reason in the journal; nothing starts
-set_setting Transport s "xyz.openbmc_project.Telemetry.Nst.Transport.UDP"
+set_setting Transport s "$T_IFACE.Transport.UDP"
 wait_state Failed || true
 expect Failed "Transport UDP"; expect_reason TransportNotAllowed
 runner_said "stopped: egress transport UDP is not supported on this gateway; QUICStream only" || { echo "the journal should name the unsupported transport"; cat "$TMP/daemon.log"; exit 1; }
@@ -284,13 +330,13 @@ runner_said "stopped: egress transport UDP is not supported on this gateway; QUI
 set_setting ActuationEnabled b true # actuation does not change the answer
 sleep 0.6
 expect Failed "Transport UDP with ActuationEnabled"; expect_reason TransportNotAllowed
-set_setting Transport s "xyz.openbmc_project.Telemetry.Nst.Transport.QUICDatagram" # no datagram egress either
+set_setting Transport s "$T_IFACE.Transport.QUICDatagram" # no datagram egress either
 sleep 0.6
 expect Failed "Transport QUICDatagram"; expect_reason TransportNotAllowed
 runner_said "stopped: egress transport QUICDatagram is not supported on this gateway; QUICStream only" || { echo "the journal should name QUICDatagram"; cat "$TMP/daemon.log"; exit 1; }
 
 # 4. QUIC stream transport with actuation -> Ready, TCP ingress open, the Truststore CA from step 1b
-set_setting Transport s "xyz.openbmc_project.Telemetry.Nst.Transport.QUICStream"
+set_setting Transport s "$T_IFACE.Transport.QUICStream"
 set_setting Port q 4433
 wait_egress "quic://127.0.0.1:4433" || true
 expect Running "QUIC endpoint with actuation"; expect_reason None
@@ -327,6 +373,7 @@ busctl --user call "$TRUST_BUS" "$TRUST_PATH" test.nst.Truststore Delete u 1
 wait_state Failed || true
 expect Failed "last CA deleted"; expect_reason InvalidConfiguration
 [ "$(no_ca)" -gt "$N" ] || { echo "the journal should name the missing certificate authority"; cat "$TMP/daemon.log"; exit 1; }
+[ ! -e "$B1" ] || { echo "the deleted CA's bundle $B1 should be removed once the store is empty"; ls -la "$TMP/run"; exit 1; }
 # an empty store is cleared by a Truststore change, not by the backoff: no read while it stays empty (the backoff
 # would have retried at 2 s and 4 s)
 READS=$(grep -c "GetManagedObjects requested" "$TMP/daemon.log" || true)
@@ -350,7 +397,7 @@ TFAKE=$!
 for _ in $(seq 1 20); do grep -q ready "$TMP/trust.log" 2>/dev/null && break; sleep 0.3; done
 grep -q ready "$TMP/trust.log" || { cat "$TMP/trust.log"; echo "fake truststore did not start again"; exit 1; }
 G=$(starts)
-rm -f "$B1" # the reinstall must write the bundle again, not find the old file
+[ ! -e "$B1" ] || { echo "the deleted CA's bundle $B1 should be gone once the store is empty"; ls -la "$TMP/run"; cat "$TMP/daemon.log"; exit 1; }
 busctl --user call "$TRUST_BUS" "$TRUST_PATH" test.nst.Truststore Install s "$TMP/ca1.pem" >/dev/null
 wait_started_after "$G" || true
 expect Running "CA installed again"; expect_reason None
@@ -390,7 +437,7 @@ echo "replace with the same content: running instance kept"
 #     TransportNotAllowed, nothing runs), then the Truststore gone; the next start must not fall back to the trust set
 #     from before the stop (Failed/InvalidConfiguration, never "keeping the trust bundle"), and comes up once the
 #     Truststore is back with a CA
-set_setting Transport s "xyz.openbmc_project.Telemetry.Nst.Transport.UDP"
+set_setting Transport s "$T_IFACE.Transport.UDP"
 wait_reason TransportNotAllowed || true
 expect Failed "Transport UDP before the CAs are deleted"; expect_reason TransportNotAllowed
 busctl --user call "$TRUST_BUS" "$TRUST_PATH" test.nst.Truststore Delete u 2
@@ -399,7 +446,7 @@ KEPT=$(grep -c "keeping the trust bundle" "$TMP/daemon.log" || true)
 kill "$TFAKE"
 wait "$TFAKE" 2>/dev/null || true
 N=$(unavailable)
-set_setting Transport s "xyz.openbmc_project.Telemetry.Nst.Transport.QUICStream"
+set_setting Transport s "$T_IFACE.Transport.QUICStream"
 for _ in $(seq 1 50); do [ "$(unavailable)" -gt "$N" ] && break; sleep 0.1; done
 wait_reason InvalidConfiguration || true # the journal line comes before the Reason is published; State is Failed either way
 expect Failed "started again with the Truststore gone and its CAs deleted while stopped"; expect_reason InvalidConfiguration
@@ -428,6 +475,9 @@ D0=$(grep -c "stopped: Enabled and ActuationEnabled are false" "$TMP/daemon.log"
 set_setting ActuationEnabled b false
 wait_state Stopped || true
 expect Stopped "after both switches off"; expect_reason Disabled
+# the runner is idle and nothing runs: no trust bundle is left behind (a stop by the settings is not read again)
+for _ in $(seq 1 20); do ls "$TMP/run"/trust-*.pem >/dev/null 2>&1 || break; sleep 0.1; done
+ls "$TMP/run"/trust-*.pem >/dev/null 2>&1 && { echo "a stop by the settings should remove the trust bundle once the runner is idle"; ls -la "$TMP/run"; exit 1; }
 D1=$(grep -c "stopped: Enabled and ActuationEnabled are false" "$TMP/daemon.log")
 [ "$D1" -gt "$D0" ] || { echo "the journal should name both switches for this stop (lines $D0 -> $D1)"; cat "$TMP/daemon.log"; exit 1; }
 [ "$(prop Connected)" = false ] || { echo "Connected should be false while Stopped"; exit 1; }
@@ -488,5 +538,98 @@ grep -q "no Truststore configured (truststore_busname and truststore_path are no
 wait_reason InvalidConfiguration || true
 expect Failed "no Truststore configured"; expect_reason InvalidConfiguration
 echo "no Truststore configured: Failed/InvalidConfiguration, logged"
+stop_daemon
+
+# 8. a settings service without a telemetry object (the actuation and ingress objects only): the daemon's GetAll on
+#    the telemetry object fails with an object-absent error (UnknownMethod from python-dbus for a path it does not
+#    serve), which is a failed read like any other, not a reason to read another object: Stopped/SettingsNotRead, the journal names the telemetry object, the chain stops there, no
+#    READY=1, nothing applied, and the read is retried (2 s); when the service comes back with the telemetry object
+#    (NameOwnerChanged) the chain completes and the defaults derive to Stopped/Disabled with READY=1
+kill "$FAKE"
+wait "$FAKE" 2>/dev/null || true
+python3 "$HERE/fake_settings.py" "$SETTINGS_BUS" "$SETTINGS_PATH" "$SETTINGS_IFACE" no-telemetry > "$TMP/fake-no-telemetry.log" 2>&1 &
+FAKE=$!
+for _ in $(seq 1 20); do grep -q ready "$TMP/fake-no-telemetry.log" 2>/dev/null && break; sleep 0.3; done
+grep -q ready "$TMP/fake-no-telemetry.log" || { cat "$TMP/fake-no-telemetry.log"; echo "fake no-telemetry settings did not start"; exit 1; }
+R0=$(grep -c "READY=1" "$TMP/notify.log" 2>/dev/null || true)
+restart_with ""
+"$@" "$DAEMON" "$TMP/gateway2.conf" > "$TMP/daemon5.log" 2>&1 &
+DPID=$!
+for _ in $(seq 1 50); do grep -q "settings object unavailable: GetAll on $T_PATH" "$TMP/daemon5.log" 2>/dev/null && break; sleep 0.1; done
+grep -q "settings object unavailable: GetAll on $T_PATH" "$TMP/daemon5.log" || { echo "an absent telemetry object should be a failed read naming the telemetry object"; cat "$TMP/daemon5.log"; exit 1; }
+grep -q "GetAll $SETTINGS_PATH requested" "$TMP/daemon5.log" && { echo "no object is read in place of the telemetry object"; cat "$TMP/daemon5.log"; exit 1; }
+grep -q "GetAll $A_PATH requested" "$TMP/daemon5.log" && { echo "the chain must stop at the failed telemetry object"; cat "$TMP/daemon5.log"; exit 1; }
+sleep 0.5 # longer than the settle time: an apply would have published a state and READY=1 by now
+expect Stopped "no telemetry object: failed read, nothing applied"; expect_reason SettingsNotRead
+[ "$(grep -c "READY=1" "$TMP/notify.log" 2>/dev/null || true)" = "$R0" ] || { echo "READY=1 sent without a complete settings read"; cat "$TMP/daemon5.log"; cat "$TMP/notify.log"; exit 1; }
+# the retry timer (2 s) asks the telemetry object again, and fails again the same way
+for _ in $(seq 1 40); do grep -q "retry: GetAll $T_PATH requested" "$TMP/daemon5.log" 2>/dev/null && break; sleep 0.1; done
+grep -q "retry: GetAll $T_PATH requested" "$TMP/daemon5.log" || { echo "the failed read should be retried"; cat "$TMP/daemon5.log"; exit 1; }
+[ "$(grep -c "settings object unavailable: GetAll on $T_PATH" "$TMP/daemon5.log")" -ge 2 ] || { for _ in $(seq 1 20); do [ "$(grep -c "settings object unavailable: GetAll on $T_PATH" "$TMP/daemon5.log")" -ge 2 ] && break; sleep 0.1; done; }
+[ "$(grep -c "settings object unavailable: GetAll on $T_PATH" "$TMP/daemon5.log")" -ge 2 ] || { echo "the retried read should fail the same way while the object is absent"; cat "$TMP/daemon5.log"; exit 1; }
+expect Stopped "retried while the telemetry object is absent"; expect_reason SettingsNotRead
+# the service comes back with the telemetry object: NameOwnerChanged reads the chain, the defaults derive
+kill "$FAKE"
+wait "$FAKE" 2>/dev/null || true
+python3 "$HERE/fake_settings.py" "$SETTINGS_BUS" "$SETTINGS_PATH" "$SETTINGS_IFACE" split > "$TMP/fake-split2.log" 2>&1 &
+FAKE=$!
+for _ in $(seq 1 20); do grep -q ready "$TMP/fake-split2.log" 2>/dev/null && break; sleep 0.3; done
+grep -q ready "$TMP/fake-split2.log" || { cat "$TMP/fake-split2.log"; echo "fake split settings did not restart"; exit 1; }
+wait_reason Disabled 80 || true
+expect Stopped "the telemetry object appeared: the read completed"; expect_reason Disabled
+for _ in $(seq 1 30); do [ "$(grep -c "READY=1" "$TMP/notify.log" 2>/dev/null || true)" != "$R0" ] && break; sleep 0.1; done
+[ "$(grep -c "READY=1" "$TMP/notify.log" 2>/dev/null || true)" != "$R0" ] || { echo "READY=1 should follow the first complete read"; cat "$TMP/daemon5.log"; cat "$TMP/notify.log"; exit 1; }
+echo "no telemetry object: failed read, nothing applied, retried, read once the object appeared"
+stop_daemon
+
+# 9. the client certificate (mutual TLS) in a fresh daemon whose client_cert_file and client_key_file both name one
+#    file, as a certificate manager client store keeps the certificate and its key: no file -> Running with server
+#    authentication only; the file installed -> a new instance presenting it; written again with the same bytes ->
+#    the instance kept; replaced -> a new instance; deleted -> a new instance without a client certificate; another
+#    file in the directory (the key of a pending CSR) -> nothing
+python3 "$HERE/fake_truststore.py" "$TRUST_BUS" "$TRUST_PATH" "$TMP/ca1.pem" > "$TMP/trust9.log" 2>&1 &
+TFAKE=$!
+for _ in $(seq 1 20); do grep -q ready "$TMP/trust9.log" 2>/dev/null && break; sleep 0.3; done
+grep -q ready "$TMP/trust9.log" || { cat "$TMP/trust9.log"; echo "fake truststore did not start for step 9"; exit 1; }
+for n in 1 2; do
+    openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 1 -subj "/CN=nst-test-client-$n" \
+        -keyout "$TMP/client$n.key" -out "$TMP/client$n.crt" >/dev/null 2>&1 || { echo "openssl could not create a test client certificate"; exit 1; }
+    cat "$TMP/client$n.crt" "$TMP/client$n.key" > "$TMP/client$n.pem"
+done
+mkdir -p "$TMP/client"
+CLIENT=$TMP/client/client.pem
+sed -e "/^bundle_dir/d" "$TMP/gateway.conf" > "$TMP/gateway3.conf"
+printf 'bundle_dir = %s\nclient_cert_file = %s\nclient_key_file = %s\n' "$TMP/run3" "$CLIENT" "$CLIENT" >> "$TMP/gateway3.conf"
+"$@" "$DAEMON" "$TMP/gateway3.conf" > "$TMP/daemon6.log" 2>&1 &
+DPID=$!
+starts9() { grep -c "ready: egress" "$TMP/daemon6.log" 2>/dev/null || true; }
+said9() { grep -c -- "$1" "$TMP/daemon6.log" 2>/dev/null || true; }
+wait_starts9() { for _ in $(seq 1 50); do [ "$(starts9)" -ge "$1" ] && [ "$(state)" = Running ] && return 0; sleep 0.1; done; return 1; }
+for _ in $(seq 1 30); do busctl --user get-property "$NS" "$OBJ" "$IFACE" State >/dev/null 2>&1 && break; sleep 0.2; done
+set_setting Transport s "$T_IFACE.Transport.QUICStream"
+set_setting Address s "127.0.0.1"
+set_setting Port q 9
+set_setting Enabled b true
+wait_starts9 1 || { echo "the gateway should start without a client certificate file"; cat "$TMP/daemon6.log"; exit 1; }
+expect Running "no client certificate file: server authentication only"
+[ "$(said9 "no client certificate at $CLIENT: server authentication only")" = 1 ] || { echo "the journal should say once that there is no client certificate"; cat "$TMP/daemon6.log"; exit 1; }
+cp "$TMP/client1.pem" "$CLIENT"
+wait_starts9 2 || { echo "an installed client certificate should recreate the instance"; cat "$TMP/daemon6.log"; exit 1; }
+expect Running "client certificate installed"
+[ "$(said9 "client certificate $CLIENT changed: presented when the collector requests one")" = 1 ] || { echo "the journal should name the installed client certificate"; cat "$TMP/daemon6.log"; exit 1; }
+cp "$TMP/client1.pem" "$CLIENT"
+sleep 1 # longer than the settle time: a recreate would have logged a new ready line by now
+[ "$(starts9)" = 2 ] || { echo "the same bytes written again must keep the instance"; cat "$TMP/daemon6.log"; exit 1; }
+cp "$TMP/client2.pem" "$CLIENT"
+wait_starts9 3 || { echo "a replaced client certificate should recreate the instance"; cat "$TMP/daemon6.log"; exit 1; }
+expect Running "client certificate replaced"
+rm "$CLIENT"
+wait_starts9 4 || { echo "a deleted client certificate should recreate the instance without one"; cat "$TMP/daemon6.log"; exit 1; }
+expect Running "client certificate deleted: server authentication only"
+[ "$(said9 "no client certificate at $CLIENT: server authentication only")" = 2 ] || { echo "the journal should say again that there is no client certificate"; cat "$TMP/daemon6.log"; exit 1; }
+cp "$TMP/client1.key" "$TMP/client/privkey.pem"
+sleep 1
+[ "$(starts9)" = 4 ] || { echo "another file in the directory is not the client certificate"; cat "$TMP/daemon6.log"; exit 1; }
+echo "client certificate: none, installed, kept on the same bytes, replaced, deleted, other files ignored"
 stop_daemon
 echo "integration: OK"

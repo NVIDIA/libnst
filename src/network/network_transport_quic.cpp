@@ -952,9 +952,13 @@ void NetworkTransportQUIC::Start()
         uint32_t bound_size = sizeof(bound);
         check_status(_api->GetParam(_listener, QUIC_PARAM_LISTENER_LOCAL_ADDRESS, &bound_size, &bound), "MsQuic listener address query");
         const socklen_t length = bound.Ip.sa_family == AF_INET6 ? sizeof(bound.Ipv6) : sizeof(bound.Ipv4);
+        // A wildcard listener keeps the unspecified family, which getnameinfo cannot format; it serves every interface
+        const network::BoundAddress bound_address = bound.Ip.sa_family == QUIC_ADDRESS_FAMILY_UNSPEC
+            ? network::BoundAddress{ network::Endpoint{ "", ntohs(bound.Ipv4.sin_port) }, AF_UNSPEC }
+            : network::BoundAddress{ network::numeric_endpoint(&bound.Ip, length), bound.Ip.sa_family };
         {
             std::scoped_lock lock(_mutex);
-            _bound.push_back(network::BoundAddress{ network::numeric_endpoint(&bound.Ip, length), bound.Ip.sa_family });
+            _bound.push_back(bound_address);
         }
         if(StopRequested())
         {

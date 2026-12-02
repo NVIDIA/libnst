@@ -55,6 +55,7 @@ endif()
 
 # ---- inputs: settings object, Truststore, configuration file -----------
 add_library(nst_ext_inputs STATIC
+    inputs/client_identity.cpp
     inputs/config_file.cpp
     inputs/settings_source.cpp
     inputs/trust_bundle.cpp

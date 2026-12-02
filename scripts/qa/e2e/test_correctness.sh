@@ -57,56 +57,10 @@ if [[ "${inv}" != "0" ]] || [[ "${badpay}" != "0" ]]; then
   exit 1
 fi
 
-# The haystack of expected output lines.
-HAYSTACK=(
-  "SensorManifest: 10 sensor(s)" \
-  "Timeseries: 10 reading(s)" \
-  "InstanceReadingsArrayInt16" \
-  "InstanceReadingsArrayUint16" \
-  "InstanceReadingsArrayInt32" \
-  "InstanceReadingsArrayUint32" \
-  "InstanceReadingsArrayInt64" \
-  "InstanceReadingsArrayUint64" \
-  "InstanceReadingsArrayFloat32" \
-  "InstanceReadingsArrayFloat64" \
-  "InstanceReadingsArrayByte" \
-  "InstanceReadingsArrayBool" \
-  "Snapshots: 1 snapshot(s)" \
-  "window (int16)" \
-  "window (uint16)" \
-  "iana_id=12345")
-
-# Add the values for each sensor for all five dispatches.
-for value in {0..4}; do
-  v=$((value - 1000))
-  HAYSTACK+=("value=int16:${v}")
-  v=$((value + 3000))
-  HAYSTACK+=("value=uint16:${v}")
-  v=$((value - 100000))
-  HAYSTACK+=("value=int32:${v}")
-  v=$((value + 100000))
-  HAYSTACK+=("value=uint32:${v}")
-  v="$((value + 1)).5"
-  HAYSTACK+=("value=float32:${v}")
-  v="$((value + 200)).1"
-  HAYSTACK+=("value=float64:${v}")
-  HAYSTACK+=("first_instance_values(float64): ${v}")
-  v=$((value + 100))
-  HAYSTACK+=("value=byte:${v}")
-  v=$((value - 5000000000))
-  HAYSTACK+=("value=int64:${v}")
-  v=$((value + 5000000000))
-  HAYSTACK+=("value=uint64:${v}")
-done
-
-# Add the values for the boolean sensors. (They repeat every-other dispatch.)
-for value in "true" "false"; do
-  HAYSTACK+=("value=bool:${value}")
-done
-
 # Check for the expected output lines.
+correctness_haystack
 FAILURES=0
-for needle in "${HAYSTACK[@]}"; do
+for needle in "${CORRECTNESS_HAYSTACK[@]}"; do
   if ! grep -qF "$needle" "$log"; then
     # report each missing expected output line
     fail "FAIL: correctness test missing expected output: ${needle}"

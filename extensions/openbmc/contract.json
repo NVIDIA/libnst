@@ -1,6 +1,6 @@
 {
-  "contract_version": "3.1",
-  "description": "Published and consumed D-Bus contract of nst-gateway-openbmc. The daemon publishes one interface, the common NST participant interface, with five properties and no method; the runner states are internal. Single source: the build generates contract.hpp and the README tables from this file.",
+  "contract_version": "3.4",
+  "description": "Published and consumed D-Bus contract of nst-gateway-openbmc. The daemon publishes one interface, the common NST participant interface, with five properties and no method; the runner states are internal. It consumes the NST settings objects of the settings service. Single source: the build generates contract.hpp and the README tables from this file.",
   "dbus": {
     "namespace": "xyz.openbmc_project.Telemetry.NstGateway",
     "namespace_note": "PLACEHOLDER bus name. The NST team picks a vendor-neutral name (not xyz.openbmc_project, which is reserved for phosphor-dbus-interfaces, and not a vendor name). Changing it is a contract version bump. The interface below is not affected: it is the common participant interface of phosphor-dbus-interfaces.",
@@ -30,13 +30,28 @@
     "interface": "xyz.openbmc_project.Telemetry.Nst",
     "default_path": "/xyz/openbmc_project/telemetry/nst",
     "default_busname": "xyz.openbmc_project.Settings",
-    "note": "The phosphor-dbus-interfaces interface xyz.openbmc_project.Telemetry.Nst, exactly as merged: these five properties and nothing else. The settings service stores them; the BMC's Redfish layer maps the Redfish TelemetryEndpoint URI onto Address, Port and Transport. A property the daemon does not know is skipped.",
-    "properties": [
-      {"name": "Enabled",           "signature": "b", "meaning": "Forward telemetry when true. The instance runs when this or ActuationEnabled is true; with both false it is stopped."},
-      {"name": "Address",           "signature": "s", "meaning": "Collector host: an IPv4 or IPv6 address or a DNS name. Empty means no collector is configured (Failed, InvalidConfiguration while a switch is on)."},
-      {"name": "Port",              "signature": "q", "meaning": "Collector port. 0 selects the default, 9095."},
-      {"name": "Transport",         "signature": "s", "meaning": "Egress profile, enum xyz.openbmc_project.Telemetry.Nst.Transport.{UDP,QUICStream,QUICDatagram}; the daemon reads the tail after the last dot. Only QUICStream is supported by this gateway (the BMC sits on the customer network, so its egress is TLS 1.3 to the operator's CA); UDP and QUICDatagram read Failed, Reason TransportNotAllowed while a switch is on and Address is set (both switches off read Stopped/Disabled, an empty Address reads Failed/InvalidConfiguration, whatever the Transport) (the journal: `egress transport <value> is not supported on this gateway; QUICStream only`). The enum keeps its three values for other platforms."},
-      {"name": "ActuationEnabled",  "signature": "b", "meaning": "Open the TCP actuation ingress on the telemetry ingress address and port (same address, same port number, TCP instead of UDP) on the QUIC stream. No separate actuation address exists (NST specification 5.1, 9.5, 19). Default false when absent."}
+    "note": "The settings service hosts one object per NST channel under the root path (settings_path) with interfaces named after the root interface (settings_interface): <root>/telemetry with <interface>.Telemetry and <root>/actuation with <interface>.Actuation on every Manager, and <root>/ingress with <interface>.Ingress on the BMC that hosts the gateway. With the production root com.nvidia.Telemetry.Nst these are com.nvidia.Telemetry.Nst.Telemetry, .Actuation and .Ingress. The root path itself hosts no object the daemon reads. Every read is the chain telemetry, actuation, ingress; an ingress object whose GetAll fails with UnknownObject, UnknownInterface, UnknownMethod or UnknownProperty is a Manager without one (the ingress comes from gateway.conf); any other error reply, a telemetry or actuation object absent the same way included, fails the read, which is retried with backoff (2 s doubling to 30 s): before the first complete read the daemon reports Stopped with reason SettingsNotRead until the objects appear; after the first complete read the last applied settings and the reported state stay as they are. A PropertiesChanged on any of the objects is applied by its interface; one of another interface under the root path is ignored. The BMC's Redfish layer maps the Redfish TelemetryEndpoint URI onto Address, Port and Transport. A property the daemon does not know is skipped.",
+    "objects": [
+      {"name": "telemetry", "path_suffix": "/telemetry", "interface_suffix": ".Telemetry", "hosted": "every Manager", "properties": [
+        {"name": "Enabled",           "signature": "b",  "meaning": "Forward telemetry when true. The instance runs when this or the actuation object's Enabled is true; with both false it is stopped."},
+        {"name": "Address",           "signature": "s",  "meaning": "Collector host: an IPv4 or IPv6 address or a DNS name. Empty means no collector is configured (Failed, InvalidConfiguration while a switch is on)."},
+        {"name": "Port",              "signature": "q",  "meaning": "Collector port. 0 selects the default, 9095."},
+        {"name": "Transport",         "signature": "s",  "meaning": "Egress profile, enum `<interface>.Telemetry.Transport.{UDP,QUICStream,QUICDatagram}`; the daemon reads the tail after the last dot. Only QUICStream is supported by this gateway (the BMC sits on the customer network, so its egress is TLS 1.3 to the operator's CA); UDP and QUICDatagram read Failed, Reason TransportNotAllowed while a switch is on and Address is set (both switches off read Stopped/Disabled, an empty Address reads Failed/InvalidConfiguration, whatever the Transport) (the journal: `egress transport <value> is not supported on this gateway; QUICStream only`)."},
+        {"name": "AllowedTransports", "signature": "as", "meaning": "The transports the platform allows; not read by the daemon, whose QUICStream-only rule is enforced in code."}
+      ]},
+      {"name": "actuation", "path_suffix": "/actuation", "interface_suffix": ".Actuation", "hosted": "every Manager", "properties": [
+        {"name": "Enabled",           "signature": "b",  "meaning": "Open the TCP actuation ingress on the telemetry ingress address and port (same address, same port number, TCP instead of UDP) on the QUIC stream. Default false when absent. The daemon reads nothing else of this object: on the BMC its Address and Port name the gateway's own ingress, which the ingress object (or gateway.conf) defines."},
+        {"name": "Address",           "signature": "s",  "meaning": "Not read by the daemon (the producers' actuation destination)."},
+        {"name": "Port",              "signature": "q",  "meaning": "Not read by the daemon."},
+        {"name": "Transport",         "signature": "s",  "meaning": "Not read by the daemon (enum `<interface>.Actuation.Transport.{TCP,QUICStream}`; the gateway's actuation ingress is TCP)."},
+        {"name": "AllowedTransports", "signature": "as", "meaning": "Not read by the daemon."}
+      ]},
+      {"name": "ingress", "path_suffix": "/ingress", "interface_suffix": ".Ingress", "hosted": "the BMC that hosts the gateway; absent elsewhere", "properties": [
+        {"name": "Address",           "signature": "s",  "meaning": "Bind address of the UDP telemetry ingress and the TCP actuation ingress: an IPv4 or IPv6 address or a host name, by the rules the telemetry Address follows. Non-empty wins over gateway.conf udp_bind; empty, or no ingress object, keeps udp_bind; a value that is not a host name or IP address reads Failed, InvalidConfiguration while a switch is on. The journal names the source that won."},
+        {"name": "Port",              "signature": "q",  "meaning": "Port number of both ingresses. Non-zero wins over gateway.conf udp_port; 0, or no ingress object, keeps udp_port."},
+        {"name": "TelemetryProtocol", "signature": "s",  "meaning": "Not read by the daemon (enum `<interface>.Ingress.Protocol.{UDP,TCP}`; the telemetry ingress is UDP)."},
+        {"name": "ActuationProtocol", "signature": "s",  "meaning": "Not read by the daemon (the actuation ingress is TCP)."}
+      ]}
     ]
   },
   "truststore": {
@@ -48,20 +63,20 @@
   },
   "config": [
     {"key": "bus",                 "default": "system",                                            "meaning": "D-Bus bus for everything: system, or session for native tests."},
-    {"key": "settings_busname",    "default": "xyz.openbmc_project.Settings",                      "meaning": "Service that hosts the settings object."},
-    {"key": "settings_path",       "default": "/xyz/openbmc_project/telemetry/nst",               "meaning": "Object path of the settings object."},
-    {"key": "settings_interface",  "default": "xyz.openbmc_project.Telemetry.Nst",                "meaning": "Interface of the settings object."},
+    {"key": "settings_busname",    "default": "xyz.openbmc_project.Settings",                      "meaning": "Service that hosts the settings objects."},
+    {"key": "settings_path",       "default": "/xyz/openbmc_project/telemetry/nst",               "meaning": "Root object path of the settings objects: `<settings_path>/telemetry`, `/actuation` and `/ingress`."},
+    {"key": "settings_interface",  "default": "xyz.openbmc_project.Telemetry.Nst",                "meaning": "Root interface of the settings objects: `<settings_interface>.Telemetry`, `.Actuation` and `.Ingress`. The production root is com.nvidia.Telemetry.Nst."},
     {"key": "truststore_busname",  "default": "",                                                  "meaning": "Certificate manager service holding the authority certificates the QUIC egress trusts. No default: the platform names its store; empty means no Truststore."},
     {"key": "truststore_path",     "default": "",                                                  "meaning": "Root path of the store's certificate objects. No default, set together with truststore_busname."},
     {"key": "bundle_dir",          "default": "/run/nst",                                         "meaning": "Directory for the generated trust bundle."},
     {"key": "dbus_busname",        "default": "<namespace>",                                       "meaning": "Bus name the daemon owns; defaults to the namespace (placeholder, see dbus.namespace_note)."},
     {"key": "dbus_path",           "default": "/xyz/openbmc_project/telemetry/nst_gateway",       "meaning": "Object path the daemon publishes; it carries the participant interface and nothing else."},
-    {"key": "udp_bind",            "default": "0.0.0.0",                                           "meaning": "Bind address for UDP telemetry ingress; the TCP actuation ingress binds the same address."},
-    {"key": "udp_port",            "default": "10001",                                             "meaning": "UDP telemetry ingress port; the TCP actuation ingress uses the same port number."},
+    {"key": "udp_bind",            "default": "0.0.0.0",                                           "meaning": "Bind address for UDP telemetry ingress when the settings ingress object has no Address; the TCP actuation ingress binds the same address."},
+    {"key": "udp_port",            "default": "10001",                                             "meaning": "UDP telemetry ingress port when the settings ingress object has no Port; the TCP actuation ingress uses the same port number."},
     {"key": "udp_rcvbuf",          "default": "0",                                                 "meaning": "SO_RCVBUF request for UDP ingress sockets; 0 keeps the system default."},
     {"key": "quic_server_name",    "default": "",                                                  "meaning": "SNI / certificate name override; empty uses the endpoint host."},
-    {"key": "client_cert_file",    "default": "",                                                  "meaning": "Client certificate for mutual TLS (optional)."},
-    {"key": "client_key_file",     "default": "",                                                  "meaning": "Client key for mutual TLS (optional)."},
+    {"key": "client_cert_file",    "default": "",                                                  "meaning": "Client certificate for mutual TLS (optional), presented when the collector requests one. It may be a file another service manages, such as a certificate manager client store: no file means no client certificate (server authentication only). The directory is watched; new content recreates the instance, the same content keeps it."},
+    {"key": "client_key_file",     "default": "",                                                  "meaning": "Private key of client_cert_file, set together with it; the same path when one file holds the certificate and the key."},
     {"key": "log_level",           "default": "info",                                              "meaning": "error, warning, info or debug."}
   ],
   "retired_config": [

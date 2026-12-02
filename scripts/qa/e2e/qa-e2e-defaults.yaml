@@ -18,6 +18,17 @@
 nstigator_port: 29437
 
 # -----------------------------------------------------------------------------
+# Multi-process scripts (gateway, QUIC, swapped roles, actuation) need more
+# ports. Each is nstigator_port plus the offset below, so moving nstigator_port
+# moves them all; an environment variable of the same name without the
+# _offset suffix (e.g. NST_GATEWAY_UDP_PORT) sets the port directly.
+# -----------------------------------------------------------------------------
+nst_gateway_udp_port_offset: 1
+nst_gateway_tcp_port_offset: 2
+nst_quic_port_offset: 3
+nst_actuation_port_offset: 4
+
+# -----------------------------------------------------------------------------
 # test_throughput.sh — minimum acceptable receive rate per burst case.
 # nstigator runs six fixed scenarios (throughput --case 1..6): three
 # metadata-heavy bursts (extra DispatchManifest during the loop) and three

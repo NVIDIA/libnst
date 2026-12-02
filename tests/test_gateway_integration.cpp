@@ -43,6 +43,7 @@
 #include "support/gateway_network.h"
 #include "support/tcp_peer.h"
 #include "support/tcp_port.h"
+#include "uri.h"
 #include "v1/actuation_generated.h"
 #include "v1/nst_generated.h"
 
@@ -354,7 +355,7 @@ std::vector<uint8_t> BuildManifestDatagram(int32_t first_sensor_id = POWER_SENSO
     for(int32_t id = first_sensor_id; id < first_sensor_id + sensor_count; ++id)
         sensors.push_back(protocol::CreateSensor(builder, id, &urn, 0, protocol::Unit_PLDMUnit, unit.Union()));
     builder.Finish(protocol::CreateSensorManifest(builder, builder.CreateVector(sensors)));
-    return ContainerDatagram(nst::IANA_NVIDIA_ID, nst::PAYLOAD_TYPE_SENSOR_MANIFEST_V1, builder);
+    return ContainerDatagram(nst::IANA_OCP_ID, nst::PAYLOAD_TYPE_SENSOR_MANIFEST_V1, builder);
 }
 
 // One reading of the power sensor from the first producer device, the telemetry a collector names with the manifest.
@@ -983,12 +984,17 @@ TEST_CASE("Gateway executable multiplexes C and C++ demo senders over QUIC", "[g
                 const uint16_t first_input_port = first_input.port;
                 const uint16_t second_input_port = second_input.port;
 
+                std::string output_uri = "quic://localhost:" + std::to_string(output.Port());
+                if(stream_mode)
+                {
+                    output_uri += "?server_name=wrong.example&ca=" + nst::network::percent_encode(certificates.ca_certificate.string());
+                    if(mutual_tls)
+                        output_uri += "&cert=" + nst::network::percent_encode(certificates.client_certificate.string()) + "&key=" + nst::network::percent_encode(certificates.client_key.string());
+                }
                 std::vector<std::string> gateway_arguments{
                     "--debug",
                     "--output",
-                    "quic://localhost:" + std::to_string(output.Port()),
-                    "--quic-ca",
-                    certificates.ca_certificate.string(),
+                    std::move(output_uri),
                     "--quic-server-name",
                     "localhost",
                     "--input",
@@ -996,11 +1002,13 @@ TEST_CASE("Gateway executable multiplexes C and C++ demo senders over QUIC", "[g
                     "--input",
                     Endpoint(second_input_port),
                 };
+                if(!stream_mode)
+                    gateway_arguments.insert(gateway_arguments.end(), { "--quic-ca", certificates.ca_certificate.string() });
                 if(!stream_mode || mutual_tls)
                     gateway_arguments.insert(gateway_arguments.end(), { "--quic-mode", stream_mode ? "stream" : "datagram" });
                 if(aggregation)
                     gateway_arguments.insert(gateway_arguments.end(), { "--system-uuid", std::string(SYSTEM_UUID_TEXT) });
-                if(mutual_tls)
+                if(mutual_tls && !stream_mode)
                 {
                     gateway_arguments.insert(gateway_arguments.end(), { "--quic-client-cert", certificates.client_certificate.string(), "--quic-client-key", certificates.client_key.string() });
                 }

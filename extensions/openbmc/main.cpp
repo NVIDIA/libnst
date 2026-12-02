@@ -4,7 +4,7 @@
 // nst-gateway-openbmc: the OpenBMC extension of the Nst gateway.
 //
 // One generic daemon around one libnst_gateway instance, in three layers:
-//   inputs/   settings object and Truststore  -> Desired value + trust bundle
+//   inputs/   settings object, Truststore and client certificate -> Desired value + trust bundle
 //   runner/   the libnst_gateway C API        -> running instance, State
 //   outputs/  participant interface, systemd, journal -> what the platform sees
 // main.cpp only wires them on one sd-event loop. The daemon knows nothing about
@@ -20,10 +20,12 @@
 #include <cstdlib>
 #include <cstring>
 #include <memory>
+#include <sys/inotify.h>
 #include <systemd/sd-bus.h>
 #include <systemd/sd-event.h>
 #include <unistd.h>
 #include "contract.hpp"
+#include "inputs/client_identity.hpp"
 #include "inputs/config_file.hpp"
 #include "inputs/settings_source.hpp"
 #include "inputs/trust_bundle.hpp"
@@ -69,9 +71,14 @@ struct Daemon
     std::unique_ptr<BusName> busname;                                                     // the daemon's bus name
     ParticipantView pview;                                                                // the Participant properties, derived from view
     std::unique_ptr<ParticipantInterface> participant;                                    // the one interface on the object: the participant façade
-    SettingsSnapshot settings;
+    SettingsSnapshot settings;                                                            // the last complete read, the one derive() sees
+    SettingsObjects objects;                                                              // the settings objects, from gateway.conf's root path and interface
+    SettingsSnapshot pending;                                                             // the snapshot the read chain in flight is assembling
+    SettingsObject read_stage = SettingsObject::Telemetry;                                // the object the GetAll in flight (settings_call) asks
+    std::string ingress_source;                                                           // where the applied ingress came from; logged when it changes
     std::string bundle;
-    std::vector<std::string> bundles_in_use; // handed to the runner, so a start may still read them; pruned when it is idle
+    std::vector<std::string> bundles_in_use;                                              // handed to the runner, so a start may still read them; pruned when it is idle
+    std::string identity_seen;                                                            // the client certificate as the journal last described it
 
     /** The contract names no default store: the platform sets both keys, or there is no Truststore to read or watch. */
     bool truststore_configured() const
@@ -214,7 +221,13 @@ struct Daemon
      */
     void apply_settings()
     {
-        const Desired desired = derive(settings, config);
+        Desired desired = derive(settings, config);
+        // The ingress object wins over gateway.conf when it has a value; say which source won whenever that changes.
+        if(desired.ingress_source != ingress_source)
+        {
+            ingress_source = desired.ingress_source;
+            log(LogLevel::Info, "ingress " + desired.udp_bind + ":" + std::to_string(desired.udp_port) + " from " + ingress_source);
+        }
         if(!desired.run)
         {
             cancel_truststore_read();
@@ -225,6 +238,7 @@ struct Daemon
             runner->apply(desired, std::string());
             return;
         }
+        apply_identity(desired);
         cancel_truststore_read(); // a newer value supersedes the one waiting for a reply
         trust_desired = desired;
         if(!truststore_configured())
@@ -236,6 +250,31 @@ struct Daemon
             finish_trust({}, std::string("GetManagedObjects could not be sent: ") + std::strerror(-r));
         else
             log(LogLevel::Debug, "Truststore " + config.truststore_path + ": GetManagedObjects requested");
+    }
+
+    /**
+     * The client certificate is read on every apply that runs an instance, so
+     * one installed, replaced or deleted reaches the runner as a new
+     * Desired::client_identity (on_client_file_changed re-applies). The
+     * journal describes it once per change.
+     */
+    void apply_identity(Desired &desired)
+    {
+        const ClientIdentity identity = read_client_identity(config);
+        apply_client_identity(desired, identity);
+        if(!identity.configured)
+            return;
+        const std::string seen = std::string(identity.present ? "present:" : "absent:") + identity.error + "/" + identity.fingerprint;
+        if(seen == identity_seen)
+            return;
+        const bool changed = !identity_seen.empty();
+        identity_seen = seen;
+        if(!identity.error.empty())
+            log(LogLevel::Warning, "client certificate: " + identity.error + "; the gateway does not start until it can be used");
+        else if(!identity.present)
+            log(LogLevel::Info, "no client certificate at " + config.client_cert_file + ": server authentication only");
+        else
+            log(LogLevel::Info, "client certificate " + config.client_cert_file + (changed ? " changed" : "") + ": presented when the collector requests one");
     }
 
     void cancel_truststore_read()
@@ -252,6 +291,22 @@ struct Daemon
      * (inputs/trust_bundle) says with which bundle, or why not. A failed read
      * is retried with the backoff until one succeeds, also while running.
      */
+    /**
+     * Once the runner has finished every apply it was handed, no start can still read an older bundle, so only the
+     * current one stays. A last CA deleted while the runner was busy, or a stop by the settings, is not decided again
+     * (an empty store is not read again, and nothing reads it while stopped), so its file goes here.
+     */
+    void prune_when_idle()
+    {
+        if(runner->completed_sequence() != runner->submitted_sequence())
+            return;
+        const std::vector<std::string> current(bundle.empty() ? 0 : 1, bundle);
+        if(bundles_in_use == current)
+            return;
+        prune_trust_bundles(config, bundle);
+        bundles_in_use = current;
+    }
+
     void finish_trust(std::vector<TrustCertificate> certificates, const std::string &read_error)
     {
         Desired desired = trust_desired;
@@ -316,9 +371,11 @@ struct Daemon
     }
 
     /**
-     * Ask the settings object for every property. Nothing waits: the reply
-     * reaches on_settings_reply from the loop. A request still in flight is
-     * dropped in favour of the new one.
+     * Read every settings object: the chain telemetry, actuation, ingress,
+     * one GetAll at a time. Nothing waits: each reply reaches on_settings_reply
+     * from the loop and asks the next object; the complete snapshot replaces
+     * the last one only at the end. A chain still in flight is dropped in
+     * favour of the new one.
      */
     void request_full_read(const char *why)
     {
@@ -327,20 +384,38 @@ struct Daemon
             sd_bus_slot_unref(settings_call); // cancels the pending call; its reply is discarded
             settings_call = nullptr;
         }
-        const int r = request_settings(bus, config, &settings_call, on_settings_reply, this);
+        // An apply still pending from a signal applied before would derive a snapshot the bus has moved past (the
+        // reason for this read): it waits for the complete snapshot, whose reply re-arms the timer (schedule_apply).
+        // A read that fails leaves the last applied configuration running; the retried read completes the chain.
+        if(settle_timer && sd_event_source_get_enabled(settle_timer, nullptr) > 0)
+        {
+            sd_event_source_set_enabled(settle_timer, SD_EVENT_OFF);
+            log(LogLevel::Debug, std::string(why) + ": pending apply suspended until the read completes");
+        }
+        pending = SettingsSnapshot{};
+        read_stage = SettingsObject::Telemetry;
+        request_stage(why);
+    }
+
+    /** Send the GetAll of the object read_stage names. */
+    void request_stage(const char *why)
+    {
+        const SettingsObjectRef &object = objects.ref(read_stage);
+        const int r = request_get_all(bus, config, object, &settings_call, on_settings_reply, this);
         if(r < 0)
         {
             // Nothing else would trigger another read (the settings service already owns its name, so no
             // NameOwnerChanged): retry with the same backoff as a failed reply.
-            log(LogLevel::Warning, std::string(why) + ": GetAll could not be sent: " + std::strerror(-r) + (settings_read ? "; keeping the last known settings" : "; not configured yet"));
-            settings_error = std::string("settings object unavailable: GetAll could not be sent: ") + std::strerror(-r);
+            log(LogLevel::Warning,
+                std::string(why) + ": GetAll " + object.path + " could not be sent: " + std::strerror(-r) + (settings_read ? "; keeping the last known settings" : "; not configured yet"));
+            settings_error = "settings object unavailable: GetAll " + object.path + " could not be sent: " + std::strerror(-r);
             read_due = true;
             if(!settings_read && participant)
                 publish_state();
             arm_retry("GetAll send failed");
         }
         else
-            log(LogLevel::Debug, std::string(why) + ": GetAll requested");
+            log(LogLevel::Debug, std::string(why) + ": GetAll " + object.path + " requested");
     }
 };
 
@@ -351,20 +426,26 @@ static void runner_log(int level, const std::string &message)
 }
 
 
-// GetAll reply: a fresh snapshot, or an error (service absent, object missing)
-// in which case the last known settings stay in force.
+// GetAll reply of the object the read chain asked (read_stage): parsed into the pending snapshot, then the next object
+// is asked; the chain ends with the ingress object and the complete snapshot replaces the last one. An error reply
+// (service absent, the telemetry or the actuation object missing) keeps the last known settings in force and the read
+// is retried: the daemon reports SettingsNotRead until the objects are there. One absence is a shape of the image, not
+// a fault: no ingress object (a Manager without one: the ingress comes from gateway.conf).
 static int on_settings_reply(sd_bus_message *m, void *userdata, sd_bus_error *) // NOSONAR cpp:S5008: required sd_bus_message_handler_t C callback signature
 {
     auto &d = *static_cast<Daemon *>(userdata);
     sd_bus_slot_unref(d.settings_call);
     d.settings_call = nullptr;
     const sd_bus_error *e = sd_bus_message_get_error(m);
+    const SettingsObjectRef &object = d.objects.ref(d.read_stage);
     std::string error;
-    SettingsSnapshot fresh;
-    if(e)
-        error = "settings object unavailable: GetAll on " + d.config.settings_path + ": " + (e->message ? e->message : e->name ? e->name : "error reply");
-    else if(!parse_settings_reply(m, fresh, error))
-        error = "settings object unreadable: " + error;
+    const bool complete = d.read_stage == SettingsObject::Ingress;
+    if(e && d.read_stage == SettingsObject::Ingress && object_absent_error(e))
+        log(LogLevel::Debug, "no ingress object " + object.path + ": the ingress comes from gateway.conf");
+    else if(e)
+        error = "settings object unavailable: GetAll on " + object.path + ": " + (e->message ? e->message : e->name ? e->name : "error reply");
+    else if(!parse_object_reply(m, d.read_stage, d.pending, error))
+        error = "settings object unreadable: " + object.path + ": " + error;
     if(!error.empty())
     {
         // Nothing is applied from a failed read: an empty snapshot would derive "Enabled is false" and a
@@ -378,7 +459,13 @@ static int on_settings_reply(sd_bus_message *m, void *userdata, sd_bus_error *) 
         d.arm_retry("settings read failed");
         return 0;
     }
-    d.settings = fresh;
+    if(!complete)
+    {
+        d.read_stage = d.read_stage == SettingsObject::Telemetry ? SettingsObject::Actuation : SettingsObject::Ingress;
+        d.request_stage("next settings object");
+        return 0;
+    }
+    d.settings = d.pending;
     d.settings_read = true;
     d.read_due = false;
     d.settings_error.clear();
@@ -387,14 +474,26 @@ static int on_settings_reply(sd_bus_message *m, void *userdata, sd_bus_error *) 
 }
 
 
-// PropertiesChanged carries the new values: apply them in place, no round
-// trip. An invalidated property (value not in the signal), a read in flight,
-// or no complete snapshot yet needs GetAll.
+// PropertiesChanged of any settings object (one match covers the root path and
+// its children; the signal's interface names the object) carries the new
+// values: apply them in place, no round trip. An invalidated property (value
+// not in the signal), a read in flight, or no complete snapshot yet needs
+// GetAll. A signal of another interface under the root path (the root
+// interface itself included), or of one of the objects' interfaces on another
+// path, is not a settings change and does nothing: it neither restarts a read
+// in flight nor re-arms the settle timer. A signal carrying the current values
+// is a settings change like any other (an idempotent write re-applies, which
+// re-reads the Truststore). The signal lands in a copy: the daemon's snapshot
+// takes it only when it is applied, so the one a pending settle timer derives
+// is always a complete, consistent one (never a new ingress Address next to
+// the Port a reread is still fetching).
 static int on_settings_changed(sd_bus_message *m, void *userdata, sd_bus_error *) // NOSONAR cpp:S5008: required sd_bus_message_handler_t C callback signature
 {
     auto &d = *static_cast<Daemon *>(userdata);
     bool full_read = false;
-    if(std::string error; !apply_properties_changed(m, d.settings, full_read, error))
+    bool ignored = false;
+    SettingsSnapshot updated = d.settings;
+    if(std::string error; !apply_properties_changed(m, d.objects, updated, full_read, ignored, error))
     {
         log(LogLevel::Warning, "settings changed: " + error);
         d.request_full_read("settings changed, signal unreadable");
@@ -405,21 +504,28 @@ static int on_settings_changed(sd_bus_message *m, void *userdata, sd_bus_error *
         d.request_full_read("settings changed, properties invalidated");
         return 0;
     }
+    if(ignored)
+    {
+        log(LogLevel::Debug, "settings changed: not one of the settings objects, ignored");
+        return 0;
+    }
     if(d.settings_call)
     {
         // A GetAll is still in flight: its reply would replace the whole snapshot and could undo the values this signal
-        // just carried. Cancel it and read everything again from the bus's current state.
+        // just carried. Cancel it and read everything again from the bus's current state, which includes them.
         d.request_full_read("settings changed during a read");
         return 0;
     }
     if(!d.settings_read)
     {
-        // No complete snapshot yet (the startup or retry GetAll failed) and no read in flight: the signal's values are
-        // kept, but a partial snapshot is never applied. A signal carrying Enabled alone would otherwise derive
-        // "no collector endpoint configured", publish Stopped and send READY=1 before the settings were ever read.
+        // No complete snapshot yet (the startup or retry GetAll failed) and no read in flight: the chain fetches the
+        // signal's values with everything else; a partial snapshot is never applied. A signal carrying Enabled alone
+        // would otherwise derive "no collector endpoint configured", publish Stopped and send READY=1 before the
+        // settings were ever read.
         d.request_full_read("settings changed before the first complete read");
         return 0;
     }
+    d.settings = updated;
     log(LogLevel::Debug, "settings changed: applied from the signal");
     d.schedule_apply();
     return 0;
@@ -447,8 +553,9 @@ static int on_name_owner_changed(sd_bus_message *m, void *userdata, sd_bus_error
 }
 
 
-// GetManagedObjects reply from the Truststore. An error reply (service absent,
-// no ObjectManager at the path) is "no certificates", logged by finish_trust.
+// GetManagedObjects reply from the Truststore. Every error reply (service
+// absent, no ObjectManager at the path, a timeout) is a failed read, also one
+// whose message is empty.
 static int on_truststore_reply(sd_bus_message *m, void *userdata, sd_bus_error *) // NOSONAR cpp:S5008: required sd_bus_message_handler_t C callback signature
 {
     auto &d = *static_cast<Daemon *>(userdata);
@@ -457,7 +564,7 @@ static int on_truststore_reply(sd_bus_message *m, void *userdata, sd_bus_error *
     std::vector<TrustCertificate> certificates;
     std::string error;
     if(const sd_bus_error *e = sd_bus_message_get_error(m))
-        error = e->message ? e->message : e->name ? e->name : "error reply";
+        error = e->message && *e->message ? e->message : e->name && *e->name ? e->name : "error reply";
     else
         parse_truststore_reply(m, d.config, certificates, error);
     d.finish_trust(std::move(certificates), error);
@@ -478,25 +585,46 @@ static int on_truststore_changed(sd_bus_message *m, void *userdata, sd_bus_error
 }
 
 
+static std::string dir_of(const std::string &path)
+{
+    const size_t slash = path.find_last_of('/');
+    return slash == std::string::npos ? std::string(".") : slash == 0 ? std::string("/") : path.substr(0, slash);
+}
+
+static std::string name_of(const std::string &path)
+{
+    const size_t slash = path.find_last_of('/');
+    return slash == std::string::npos ? path : path.substr(slash + 1);
+}
+
+
+// A client certificate file written, renamed into place or deleted, or the
+// watch queue overflowed: read it again on the settled path. Other files in
+// the directory (the certificate manager's key for a pending CSR) are not
+// the identity.
+static int on_client_file_changed(sd_event_source *, const struct inotify_event *event, void *userdata)
+{
+    auto &d = *static_cast<Daemon *>(userdata);
+    const std::string name = event->len > 0 ? std::string(event->name) : std::string();
+    if((event->mask & IN_Q_OVERFLOW) == 0 && name != name_of(d.config.client_cert_file) && name != name_of(d.config.client_key_file))
+        return 0;
+    if(!d.settings_read)
+        return 0;
+    log(LogLevel::Debug, "client certificate file changed: " + (name.empty() ? std::string("watch queue overflow") : name));
+    d.schedule_apply();
+    return 0;
+}
+
+
 // The runner's worker changed the reported state (Starting, Ready, Degraded,
 // Stopped, or the instance ended on its own): read it and publish.
 static int on_wake(sd_event_source *, int, uint32_t, void *userdata)
 {
     auto &d = *static_cast<Daemon *>(userdata);
     d.runner->on_wake();
+    d.prune_when_idle();
     d.publish_state();
     return 0;
-}
-
-
-static std::string match_rule(const std::string &sender, const std::string &path, const char *member, const std::string &arg0)
-{
-    std::string rule = "type='signal',sender='" + sender + "',interface='org.freedesktop.DBus.Properties',member='" + member + "'";
-    if(!path.empty())
-        rule += ",path='" + path + "'";
-    if(!arg0.empty())
-        rule += ",arg0='" + arg0 + "'";
-    return rule;
 }
 
 
@@ -628,6 +756,7 @@ int main(int argc, char **argv)
     }
 
     d.runner = std::make_unique<GatewayRunner>(runner_log);
+    d.objects = settings_objects(d.config);
     // The one interface on the object: the common participant façade, Name "gateway", Role Gateway, the state in the
     // PDI vocabulary, no methods. Its vtable is registered before the bus name is requested, so the participant is on
     // the bus from daemon start (Stopped, SettingsNotRead) and never invisible to a reader.
@@ -667,7 +796,11 @@ int main(int argc, char **argv)
         bool truststore = false; // installed only when a Truststore is configured
     };
     const std::array watches = {
-        Watch{ "match settings PropertiesChanged", match_rule(d.config.settings_busname, d.config.settings_path, "PropertiesChanged", d.config.settings_interface), on_settings_changed },
+        // One match for every settings object: the channel objects under the root path; the handler tells them
+        // apart by the interface in the signal.
+        Watch{ "match settings PropertiesChanged",
+              "type='signal',sender='" + d.config.settings_busname + "',interface='org.freedesktop.DBus.Properties',member='PropertiesChanged',path_namespace='" + d.config.settings_path + "'",
+              on_settings_changed },
         // arg0 = the settings bus name: without it every connect and disconnect on the system bus (bmcweb clients, busctl,
         // ipmid sessions) would wake the daemon and run the handler.
         Watch{ "match NameOwnerChanged", "type='signal',sender='org.freedesktop.DBus',interface='org.freedesktop.DBus',member='NameOwnerChanged',arg0='" + d.config.settings_busname + "'",
@@ -696,6 +829,19 @@ int main(int argc, char **argv)
             log(LogLevel::Error, std::string(w.name) + ": " + std::strerror(-r));
             return 1;
         }
+    }
+    // The client certificate files: a certificate manager writes, replaces and deletes its file in place, so the
+    // directory is watched (the file need not exist yet). Without the watch a change applies at the next settings
+    // change or daemon start, so a directory that cannot be watched is a warning, not a startup error.
+    std::vector<std::string> client_dirs;
+    for(const std::string *file : { &d.config.client_cert_file, &d.config.client_key_file })
+        if(!file->empty() && std::find(client_dirs.begin(), client_dirs.end(), dir_of(*file)) == client_dirs.end())
+            client_dirs.push_back(dir_of(*file));
+    for(const std::string &dir : client_dirs)
+    {
+        r = sd_event_add_inotify(d.loop, nullptr, dir.c_str(), IN_CLOSE_WRITE | IN_MOVED_TO | IN_MOVED_FROM | IN_CREATE | IN_DELETE | IN_ONLYDIR, on_client_file_changed, &d);
+        if(r < 0)
+            log(LogLevel::Warning, "client certificate watch on " + dir + ": " + std::strerror(-r) + "; a change applies at the next settings change or daemon start");
     }
     r = sd_event_add_io(d.loop, &d.wake_source, d.runner->wake_fd(), EPOLLIN, on_wake, &d);
     if(r < 0)

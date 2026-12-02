@@ -3,8 +3,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """Check that contract.json is well formed: required sections, the participant
 interface as the one published interface (five properties, no method) with its
-state mapping, valid D-Bus signatures, a version of the form MAJOR.MINOR, the settings properties exactly
-those of the interface. Usage: contract_schema_test.py contract.json"""
+state mapping, valid D-Bus signatures, a version of the form MAJOR.MINOR, the settings objects and their
+properties exactly those of the interfaces. Usage: contract_schema_test.py contract.json"""
 import json
 import re
 import sys
@@ -157,14 +157,39 @@ if any(m.get("runner_state") != "Degraded" and m.get("reason") == "LibraryLost" 
 if any(m.get("runner_state") != "Degraded" and m.get("reason") == "IngressUnavailable" for m in mapping):
     problems.append("state_mapping: IngressUnavailable belongs to the runner's Degraded state only")
 
-snames = [p["name"] for p in c["settings"]["properties"]]
-if len(snames) != len(set(snames)):
-    problems.append("duplicate settings property names")
-if snames != ["Enabled", "Address", "Port", "Transport", "ActuationEnabled"]:
-    problems.append(f"settings properties {snames} are not the five of xyz.openbmc_project.Telemetry.Nst")
-for p in c["settings"]["properties"]:
-    if not valid_signature(p["signature"]):
-        problems.append(f"setting {p['name']}: bad signature {p['signature']!r}")
+# The single root object of images built before the split is not read since 3.3 (its interface left
+# phosphor-dbus-interfaces): the contract carries the channel objects only.
+if "properties" in c["settings"]:
+    problems.append("settings.properties describes the retired single root object; the daemon reads the channel objects only")
+if "deprecated" in c["settings"].get("note", ""):
+    problems.append("settings.note still describes the retired single root object")
+# The channel objects: telemetry and actuation (every Manager) and ingress (the gateway's BMC), each under the root
+# path and interface with a fixed suffix, with the properties of their phosphor-dbus-interfaces definitions.
+OBJECTS = {
+    "telemetry": ("/telemetry", ".Telemetry", ["Enabled", "Address", "Port", "Transport", "AllowedTransports"]),
+    "actuation": ("/actuation", ".Actuation", ["Enabled", "Address", "Port", "Transport", "AllowedTransports"]),
+    "ingress": ("/ingress", ".Ingress", ["Address", "Port", "TelemetryProtocol", "ActuationProtocol"]),
+}
+objects = c["settings"].get("objects", [])
+onames = [o.get("name") for o in objects]
+if onames != list(OBJECTS):
+    problems.append(f"settings.objects {onames} are not {list(OBJECTS)}")
+if not objects:
+    problems.append("settings.objects missing")
+for o in objects:
+    exp = OBJECTS.get(o.get("name"))
+    if not exp:
+        continue
+    if o.get("path_suffix") != exp[0] or o.get("interface_suffix") != exp[1]:
+        problems.append(f"settings object {o['name']}: suffixes {o.get('path_suffix')!r} {o.get('interface_suffix')!r} are not {exp[0]!r} {exp[1]!r}")
+    if not o.get("hosted"):
+        problems.append(f"settings object {o['name']}: hosted missing")
+    names = [p["name"] for p in o.get("properties", [])]
+    if names != exp[2]:
+        problems.append(f"settings object {o['name']}: properties {names} are not {exp[2]}")
+    for p in o.get("properties", []):
+        if not valid_signature(p.get("signature", "")) or not p.get("meaning"):
+            problems.append(f"settings object {o['name']} property {p.get('name')}: bad signature or meaning missing")
 
 keys = [k["key"] for k in c["config"]]
 if len(keys) != len(set(keys)):
@@ -187,4 +212,4 @@ for k in c["config"]:
 
 if problems:
     sys.exit("\n".join(problems))
-print(f"contract.json OK: version {c['contract_version']}, interface {pa['interface']} ({len(mapping)} mapping rows), {len(snames)} settings, {len(keys)} config keys")
+print(f"contract.json OK: version {c['contract_version']}, interface {pa['interface']} ({len(mapping)} mapping rows), {len(objects)} settings objects, {len(keys)} config keys")

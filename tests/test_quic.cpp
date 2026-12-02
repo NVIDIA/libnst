@@ -16,6 +16,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <future>
 #include <iterator>
 #include <mutex>
 #include <netinet/in.h>
@@ -29,14 +30,19 @@
 #include <system_error>
 #include <thread>
 #include <unistd.h>
+#include <v1/actuation_generated.h>
 #include <vector>
 #include "network_transport_quic.h"
 #include "nst_api.h"
 #include "nst_defs.h"
+#include "nst_gateway.h"
+#include "output.h"
+#include "private/device_urn.h"
 #include "private/nst.h"
 #include "private/protocol.h"
 #include "socket.h"
 #include "support/quic_test_probe.h"
+#include "support/tcp_port.h"
 #include "uri.h"
 
 
@@ -258,16 +264,22 @@ public:
         return _condition.wait_for(lock, EVENT_TIMEOUT, [this] { return _connected > 0; });
     }
 
+    bool WaitDisconnected()
+    {
+        std::unique_lock lock(_mutex);
+        return _condition.wait_for(lock, EVENT_TIMEOUT, [this] { return _disconnected > 0; });
+    }
+
     bool WaitPayload()
     {
         std::unique_lock lock(_mutex);
         return _condition.wait_for(lock, EVENT_TIMEOUT, [this] { return !_payloads.empty(); });
     }
 
-    bool WaitPayloadType(uint32_t payload_type_id)
+    bool WaitPayloadType(uint32_t payload_type_id, std::chrono::milliseconds timeout = EVENT_TIMEOUT)
     {
         std::unique_lock lock(_mutex);
-        return _condition.wait_for(lock, EVENT_TIMEOUT,
+        return _condition.wait_for(lock, timeout,
             [this, payload_type_id] { return std::any_of(_payloads.begin(), _payloads.end(), [payload_type_id](const ReceivedPayload &p) { return p.payload_type_id == payload_type_id; }); });
     }
 
@@ -514,6 +526,30 @@ TEST_CASE("QUIC stream mode carries containers both ways on one stream", "[quic]
     client->Stop();
     client->Join();
     client.reset();
+    listener->Stop();
+    listener->Join();
+}
+
+
+TEST_CASE("QUIC listener on all interfaces reports its port and accepts loopback clients", "[quic][network]")
+{
+    const TestCertificates certificates = GenerateCertificates();
+    DatagramRecorder server;
+    DatagramRecorder client_side;
+    auto listener = std::make_unique<NetworkTransportQUIC>(Parse(QuicUrl("", EphemeralUdpPort(), nst::network::Role::LISTEN, ServerTls(certificates))), server.Handlers());
+    listener->Start();
+    const std::vector<nst::network::BoundAddress> bound = listener->Bound();
+    REQUIRE(bound.size() == 1);
+    CHECK(bound.front().endpoint.host.empty());
+    CHECK(bound.front().address_family == AF_UNSPEC);
+
+    auto client = std::make_unique<NetworkTransportQUIC>(LoopbackClient(bound.front().endpoint.port), client_side.Handlers());
+    client->SetTls(ClientTls(certificates));
+    client->Start();
+    REQUIRE(client_side.WaitConnected());
+
+    client->Stop();
+    client->Join();
     listener->Stop();
     listener->Join();
 }
@@ -1070,4 +1106,264 @@ TEST_CASE("Nstener decodes one QUIC payload", "[nstener][quic]")
     CHECK(output.find("total datagrams:\t1\n") != std::string::npos);
     CHECK(output.find("total payloads:\t1\n") != std::string::npos);
     CHECK(output.find("raw payloads:\t\t1\n") != std::string::npos);
+}
+
+
+using GatewayPtr = std::unique_ptr<nst_gateway_t, decltype(&nst_gateway_destroy)>;
+
+
+static GatewayPtr CreateGateway()
+{
+    nst_gateway_t *gateway = nullptr;
+    REQUIRE(nst_gateway_create(&gateway) == NST_GATEWAY_STATUS_OK);
+    return GatewayPtr(gateway, &nst_gateway_destroy);
+}
+
+
+// A controller: a stream-mode QUIC client of a listening gateway
+static std::unique_ptr<NetworkTransportQUIC> StartController(const TestCertificates &certificates, uint16_t port, DatagramRecorder &recorder)
+{
+    nst::QuicEndpoint endpoint = LoopbackClient(port);
+    endpoint.stream = true;
+    auto controller = std::make_unique<NetworkTransportQUIC>(endpoint, recorder.Handlers());
+    controller->SetTls(ClientTls(certificates));
+    controller->Start();
+    REQUIRE(recorder.WaitConnected());
+    return controller;
+}
+
+
+static void SendPayload(NetworkTransport &transport, uint32_t iana_id, uint32_t payload_type_id, const std::vector<uint8_t> &body)
+{
+    REQUIRE(transport.AddPayload(iana_id, payload_type_id, body.data(), static_cast<uint16_t>(body.size())));
+    REQUIRE(transport.DispatchPayloads());
+}
+
+
+static std::vector<uint8_t> PowerRequest(uint64_t request_id, const nst::actuation::v1::DeviceLocator &device)
+{
+    namespace wire = nst::actuation::v1;
+    flatbuffers::FlatBufferBuilder builder;
+    const std::vector<flatbuffers::Offset<wire::Knob>> knobs{ wire::CreateKnob(builder, wire::UKnob_CPUPowerKnob, wire::CreateCPUPowerKnob(builder, &device, 100.0F).Union()) };
+    builder.Finish(wire::CreateActuationRequestDirect(builder, request_id, &knobs));
+    return std::vector<uint8_t>(builder.GetBufferPointer(), builder.GetBufferPointer() + builder.GetSize());
+}
+
+
+static std::vector<uint64_t> ResponseIds(DatagramRecorder &recorder)
+{
+    std::vector<uint64_t> ids;
+    for(const ReceivedPayload &payload : recorder.All())
+    {
+        if(payload.payload_type_id == nst::PAYLOAD_TYPE_ACTUATION_RESPONSE_V1)
+            ids.push_back(flatbuffers::GetRoot<nst::actuation::v1::ActuationResponse>(payload.data.data())->request_id());
+    }
+    return ids;
+}
+
+
+struct GatewayLog
+{
+    std::mutex mutex;
+    std::condition_variable condition;
+    std::vector<std::string> lines;
+
+    static void Capture(void *user_data, char const *message)
+    {
+        auto &log = *static_cast<GatewayLog *>(user_data);
+        std::scoped_lock lock(log.mutex);
+        log.lines.emplace_back(message);
+        log.condition.notify_all();
+    }
+
+    bool Wait(std::string_view text)
+    {
+        std::unique_lock lock(mutex);
+        return condition.wait_for(lock, EVENT_TIMEOUT,
+            [this, text] { return std::any_of(lines.begin(), lines.end(), [text](const std::string &line) { return line.find(text) != std::string::npos; }); });
+    }
+};
+
+
+TEST_CASE("Gateway QUIC output URI selects the listen role and validates its query", "[quic][gateway][config]")
+{
+    GatewayPtr gateway = CreateGateway();
+    for(const char *uri : { "quic://:1", "quic://127.0.0.1:1?bogus=1", "quic://127.0.0.1:1?cert=a.pem", "quic://127.0.0.1:1?mode=both", "quic://127.0.0.1:1?ca=%zz", "udp://:1?listen" })
+    {
+        INFO(uri);
+        CHECK(nst_gateway_set_output_uri(gateway.get(), uri) == NST_GATEWAY_STATUS_INVALID_ARGUMENT);
+    }
+    REQUIRE(nst_gateway_set_output_uri(gateway.get(), "quic://:1?listen&mode=datagram") == NST_GATEWAY_STATUS_OK);
+    REQUIRE(nst_gateway_add_input_uri(gateway.get(), "udp://127.0.0.1:1?listen") == NST_GATEWAY_STATUS_OK);
+    // A listener without a certificate fails when it starts, since nst_gateway_set_quic_tls may still supply one
+    CHECK(nst_gateway_start(gateway.get()) == NST_GATEWAY_STATUS_RUNTIME_ERROR);
+}
+
+
+TEST_CASE("Gateway QUIC output listens and follows its newest controller", "[quic][gateway][stream][actuation]")
+{
+    namespace wire = nst::actuation::v1;
+    const TestCertificates certificates = GenerateCertificates();
+    const uint16_t output_port = EphemeralUdpPort();
+    const uint16_t input_port = EphemeralUdpPort();
+    GatewayLog log;
+    GatewayPtr gateway = CreateGateway();
+    REQUIRE(nst_gateway_set_log_callback(gateway.get(), &GatewayLog::Capture, &log) == NST_GATEWAY_STATUS_OK);
+    // The URI alone makes the gateway the QUIC server
+    const std::string output_uri = QuicUrl("", output_port, nst::network::Role::LISTEN, ServerTls(certificates)) + "&mode=stream";
+    REQUIRE(nst_gateway_set_output_uri(gateway.get(), output_uri.c_str()) == NST_GATEWAY_STATUS_OK);
+    const std::string input_uri = "udp://127.0.0.1:" + std::to_string(input_port) + "?listen";
+    REQUIRE(nst_gateway_add_input_uri(gateway.get(), input_uri.c_str()) == NST_GATEWAY_STATUS_OK);
+    REQUIRE(nst_gateway_start(gateway.get()) == NST_GATEWAY_STATUS_OK);
+
+    std::unique_ptr<NetworkTransport> sender = NetworkTransport::Create("udp://127.0.0.1:" + std::to_string(input_port));
+    // The gateway learns of a controller after the controller does, so telemetry is resent until it arrives
+    const auto deliver = [&sender](DatagramRecorder &recorder, uint32_t payload_type_id)
+    {
+        const auto deadline = std::chrono::steady_clock::now() + EVENT_TIMEOUT;
+        while(std::chrono::steady_clock::now() < deadline)
+        {
+            SendPayload(*sender, 32473, payload_type_id, { 1 });
+            if(recorder.WaitPayloadType(payload_type_id, std::chrono::milliseconds(100)))
+                return true;
+        }
+        return false;
+    };
+
+    DatagramRecorder first_side;
+    auto first = StartController(certificates, output_port, first_side);
+    REQUIRE(deliver(first_side, 1));
+
+    DatagramRecorder second_side;
+    auto second = StartController(certificates, output_port, second_side);
+    REQUIRE(deliver(second_side, 2));
+    // Once the newest controller receives telemetry it is the upstream, and the older one gets nothing more
+    REQUIRE(deliver(second_side, 3));
+    for(const ReceivedPayload &payload : first_side.All())
+        CHECK(payload.payload_type_id != 3);
+
+    // Only the upstream actuates; the gateway answers a request for an unknown device itself
+    const wire::DeviceLocator unknown(wire::UUID(1, 2), wire::UUID(), 0);
+    SendPayload(*first, nst::IANA_NVIDIA_ID, nst::PAYLOAD_TYPE_ACTUATION_REQUEST_V1, PowerRequest(11, unknown));
+    REQUIRE(log.Wait("ignored an actuation request from a peer that is not the upstream"));
+    SendPayload(*second, nst::IANA_NVIDIA_ID, nst::PAYLOAD_TYPE_ACTUATION_REQUEST_V1, PowerRequest(12, unknown));
+    REQUIRE(second_side.WaitPayloadType(nst::PAYLOAD_TYPE_ACTUATION_RESPONSE_V1));
+    CHECK(ResponseIds(second_side) == std::vector<uint64_t>{ 12 });
+    CHECK(ResponseIds(first_side).empty());
+
+    // When the upstream leaves, the remaining controller takes over
+    QuicTestProbe::CloseConnections(*second);
+    // Stop's silent shutdown would replace a close still in flight; stopping inside the reconnect backoff keeps it closed
+    REQUIRE(second_side.WaitDisconnected());
+    second->Stop();
+    second->Join();
+    second.reset();
+    REQUIRE(deliver(first_side, 4));
+
+    first->Stop();
+    first->Join();
+    REQUIRE(nst_gateway_stop(gateway.get()) == NST_GATEWAY_STATUS_OK);
+    REQUIRE(nst_gateway_wait(gateway.get()) == NST_GATEWAY_STATUS_OK);
+}
+
+
+TEST_CASE("Gateway QUIC output rejects a reply from a retired upstream session", "[quic][gateway][stream][actuation]")
+{
+    using nst::gateway::Output;
+    const TestCertificates certificates = GenerateCertificates();
+    const uint16_t port = EphemeralUdpPort();
+    nst::gateway::OutputConfig config;
+    const auto uri = nst::network::parse_uri(QuicUrl("127.0.0.1", port, nst::network::Role::LISTEN, ServerTls(certificates)));
+    REQUIRE(uri);
+    nst::gateway::apply_quic_output_uri(config, uri.uri);
+
+    std::promise<uint64_t> first_ready;
+    std::promise<uint64_t> second_ready;
+    auto first_session = first_ready.get_future();
+    auto second_session = second_ready.get_future();
+    auto output = nst::gateway::create_quic_output(config, {}, {}, {},
+        [&](uint64_t generation, bool ready)
+        {
+            if(ready && generation == 1)
+                first_ready.set_value(generation);
+            else if(ready && generation == 2)
+                second_ready.set_value(generation);
+        });
+    output->Start();
+    DatagramRecorder first_side;
+    auto first = StartController(certificates, port, first_side);
+    REQUIRE(first_session.wait_for(EVENT_TIMEOUT) == std::future_status::ready);
+    DatagramRecorder second_side;
+    auto second = StartController(certificates, port, second_side);
+    REQUIRE(second_session.wait_for(EVENT_TIMEOUT) == std::future_status::ready);
+
+    const uint8_t body = 1;
+    const auto reply = [&](uint64_t generation) { return output->Send(nst::IANA_NVIDIA_ID, nst::PAYLOAD_TYPE_ACTUATION_RESPONSE_V1, &body, sizeof(body), "test", generation); };
+    CHECK(reply(first_session.get()) == Output::SendResult::FAILED);
+    REQUIRE(reply(second_session.get()) == Output::SendResult::SENT);
+    REQUIRE(second_side.WaitPayloadType(nst::PAYLOAD_TYPE_ACTUATION_RESPONSE_V1));
+    output->Stop();
+    output->Wait();
+}
+
+
+TEST_CASE("Gateway relays actuation with both connection roles reversed by URI", "[quic][gateway][stream][actuation]")
+{
+    namespace wire = nst::actuation::v1;
+    const TestCertificates certificates = GenerateCertificates();
+    const uint16_t output_port = EphemeralUdpPort();
+    const nst::test::PortReservation actuation = nst::test::ReserveLoopbackPort();
+
+    // The libnst host listens for the gateway on its actuation channel
+    std::mutex mutex;
+    std::condition_variable condition;
+    std::vector<float> applied;
+    auto host = nst::Nst::Create();
+    nst::DeviceLocator cpu{ {}, 0 };
+    cpu.uuid.fill(0xC0);
+    host->AddDevice(32473, 1, 1)
+        ->SetPowerKnobs(nst::KnobType::CPU_POWER, { cpu },
+            [&](const nst::DeviceLocator &, float watts)
+            {
+                std::scoped_lock lock(mutex);
+                applied.push_back(watts);
+                condition.notify_all();
+                return nst::ActuationStatus::OK;
+            });
+    host->SetConfig(nst::ConfigKey::ACTUATION_ENDPOINT_URL, "tcp://127.0.0.1:" + std::to_string(actuation.port) + "?listen");
+
+    // The gateway connects to the host and listens for the controller, configured by URIs alone
+    GatewayPtr gateway = CreateGateway();
+    const std::string output_uri = QuicUrl("127.0.0.1", output_port, nst::network::Role::LISTEN, ServerTls(certificates));
+    REQUIRE(nst_gateway_set_output_uri(gateway.get(), output_uri.c_str()) == NST_GATEWAY_STATUS_OK);
+    const std::string input_uri = "tcp://127.0.0.1:" + std::to_string(actuation.port);
+    REQUIRE(nst_gateway_add_input_uri(gateway.get(), input_uri.c_str()) == NST_GATEWAY_STATUS_OK);
+    REQUIRE(nst_gateway_start(gateway.get()) == NST_GATEWAY_STATUS_OK);
+
+    DatagramRecorder controller_side;
+    auto controller = StartController(certificates, output_port, controller_side);
+    REQUIRE(controller_side.WaitPayloadType(nst::PAYLOAD_TYPE_ACTUATION_ANNOUNCEMENT_V1));
+
+    nst::DeviceURN urn = nst::make_device_urn(32473, 1, 1);
+    wire::UUID wire_urn;
+    static_assert(sizeof(wire_urn) == sizeof(urn));
+    std::memcpy(static_cast<void *>(&wire_urn), &urn, sizeof(wire_urn));
+    const wire::DeviceLocator device(wire_urn, wire::UUID(0xC0C0C0C0C0C0C0C0ULL, 0xC0C0C0C0C0C0C0C0ULL), 0);
+    SendPayload(*controller, nst::IANA_NVIDIA_ID, nst::PAYLOAD_TYPE_ACTUATION_REQUEST_V1, PowerRequest(21, device));
+    REQUIRE(controller_side.WaitPayloadType(nst::PAYLOAD_TYPE_ACTUATION_RESPONSE_V1));
+    CHECK(ResponseIds(controller_side) == std::vector<uint64_t>{ 21 });
+    const ReceivedPayload response = controller_side.OfType(nst::PAYLOAD_TYPE_ACTUATION_RESPONSE_V1);
+    const auto *statuses = flatbuffers::GetRoot<wire::ActuationResponse>(response.data.data())->knob_statuses();
+    REQUIRE(statuses != nullptr);
+    REQUIRE(statuses->size() == 1);
+    CHECK(statuses->Get(0) == wire::ActuationStatusCode_Ok);
+    {
+        std::scoped_lock lock(mutex);
+        CHECK(applied == std::vector<float>{ 100.0F });
+    }
+
+    controller->Stop();
+    controller->Join();
+    REQUIRE(nst_gateway_stop(gateway.get()) == NST_GATEWAY_STATUS_OK);
+    REQUIRE(nst_gateway_wait(gateway.get()) == NST_GATEWAY_STATUS_OK);
 }

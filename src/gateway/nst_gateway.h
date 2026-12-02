@@ -65,8 +65,18 @@ extern "C"
     NST_GATEWAY_API void nst_gateway_destroy(nst_gateway_t *gateway);
 
     /**
-     * Configure the single downstream destination URI: udp://, or quic:// when
+     * Configure the single downstream URI: udp://host:port, or quic:// when
      * libnst_gateway is built with QUIC (NST_DISABLE_QUIC is not defined).
+     * A UDP output sends to its host and takes no query options. A QUIC output
+     * takes the libnst quic:// query: quic://host:port connects to a remote
+     * and quic://[host]:port?listen accepts remotes (an empty host means all
+     * interfaces). mode=stream|datagram and the percent-encoded TLS keys ca,
+     * cert, key, and server_name replace the settings of
+     * nst_gateway_set_quic_mode and nst_gateway_set_quic_tls; settings the
+     * URI omits keep their values, and a later call to either setter overrides
+     * the URI. A listening output needs cert and key. Its newest ready remote
+     * is the upstream; when it leaves, the previous remote still connected
+     * takes over. Actuation requests from other remotes are ignored.
      */
     NST_GATEWAY_API nst_gateway_status_t nst_gateway_set_output_uri(nst_gateway_t *gateway, char const *uri);
 
@@ -93,9 +103,13 @@ extern "C"
 
 #ifndef NST_DISABLE_QUIC
     /**
-     * Configure QUIC trust, optional client authentication, and an optional
+     * Configure QUIC trust, the local certificate, and an optional
      * SNI/certificate-name override. NULL and empty strings select defaults.
-     * A nonempty ca_path replaces the system trust roots for server validation.
+     * A connecting output validates the server against a nonempty ca_path,
+     * which replaces the system trust roots, and presents the certificate as
+     * its client certificate. A listening output requires the certificate as
+     * its server certificate, requires remotes to present a client certificate
+     * chained to a nonempty ca_path, and ignores server_name.
      * Passing defaults for every argument clears custom TLS configuration.
      * The output URI must already be configured with the quic:// scheme.
      */
@@ -105,6 +119,7 @@ extern "C"
 
     /**
      * Add an upstream UDP bind endpoint. An empty host binds wildcard addresses.
+     * Equivalent to nst_gateway_add_input_uri with udp://host:port?listen.
      */
     NST_GATEWAY_API nst_gateway_status_t nst_gateway_add_input(nst_gateway_t *gateway, char const *host, uint16_t port);
 
@@ -119,17 +134,30 @@ extern "C"
     NST_GATEWAY_API nst_gateway_status_t nst_gateway_set_udp_receive_buffer_size(nst_gateway_t *gateway, uint32_t bytes);
 
     /**
-     * Add an upstream TCP listen endpoint from a URI such as "tcp://:10002?listen".
-     * The listen query flag is required. An empty host binds all interfaces (IPv4
-     * and IPv6). Each connection carries one NST container: the client and the
-     * gateway each send a container header first, then the client sends payload
-     * records. Each payload is forwarded as its own container; payloads too large
-     * for one datagram are dropped. Optional query keys, joined with '&':
-     * max_clients (default 256), when_full=reject|replace_oldest (default reject),
+     * Add an upstream input from a libnst transport URI, so switching protocol
+     * or role changes only the URI:
+     * - "udp://[host]:port?listen" binds every resolved address (an empty host
+     *   binds wildcard addresses). The listen flag is required. The optional
+     *   receive_buffer_size key overrides nst_gateway_set_udp_receive_buffer_size
+     *   for this input.
+     * - "tcp://[host]:port?listen" accepts peers (an empty host binds all
+     *   interfaces, IPv4 and IPv6); "tcp://host:port" connects to one peer, such
+     *   as a libnst instance listening for its telemetry or actuation channel,
+     *   and reconnects with backoff whenever the connection drops.
+     * Each TCP connection carries one NST container per direction: both ends
+     * send a container header first, then the peer sends payload records. Each
+     * payload is forwarded as its own container; payloads too large for one
+     * datagram are dropped. Optional TCP query keys, joined with '&':
      * handshake_timeout_ms (default 5000), nodelay=0|1, keepalive=0|1,
      * keepalive_idle_s, keepalive_interval_s, keepalive_count, user_timeout_ms,
-     * and send_timeout_ms. Unknown, duplicate, or connect-only keys are rejected.
+     * and send_timeout_ms; listen only: max_clients (default 256) and
+     * when_full=reject|replace_oldest (default reject); connect only:
+     * connect_timeout_ms, reconnect_min_ms, and reconnect_max_ms.
+     * Unknown, duplicate, or role-mismatched keys are rejected.
      */
+    NST_GATEWAY_API nst_gateway_status_t nst_gateway_add_input_uri(nst_gateway_t *gateway, char const *uri);
+
+    /** Add an upstream TCP input; nst_gateway_add_input_uri restricted to the tcp:// scheme. */
     NST_GATEWAY_API nst_gateway_status_t nst_gateway_add_tcp_input(nst_gateway_t *gateway, char const *uri);
 
     /** Set or clear the serialized diagnostic callback. */

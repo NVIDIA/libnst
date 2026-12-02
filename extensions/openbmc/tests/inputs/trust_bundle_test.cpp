@@ -349,8 +349,8 @@ TEST_CASE("decide_trust: an empty store does not start and waits for a Truststor
     CHECK_FALSE(d.run);
     CHECK(d.wait_for_store);
     CHECK(d.reason == "no certificate authority for the quic:// collector: no certificate in the Truststore " + c.truststore_path);
-    CHECK(d.bundles_in_use == std::vector<std::string>{ used.bundle }); // still the runner's until the fault is applied
-    CHECK(fs::exists(used.bundle));
+    CHECK(d.bundles_in_use.empty()); // the runner is idle: nothing reads the old bundle any more
+    CHECK_FALSE(fs::exists(used.bundle));
 }
 
 
@@ -363,10 +363,28 @@ TEST_CASE("decide_trust: the last CA deleted removes its bundle once the runner 
     const TrustDecision busy = decide_trust({}, "", c, used.bundle, used.bundles_in_use, false);
     CHECK_FALSE(busy.run);
     CHECK(fs::exists(used.bundle)); // a start in progress may still read it
-    const TrustDecision idle = decide_trust({}, "", c, "", busy.bundles_in_use, true);
-    CHECK_FALSE(idle.run);
-    CHECK(idle.bundles_in_use.empty());
+    CHECK(busy.bundles_in_use == used.bundles_in_use);
+    // The daemon forgets the bundle and does not read the empty store again; once the runner is idle it prunes.
+    prune_trust_bundles(c, "");
     CHECK_FALSE(fs::exists(used.bundle));
+}
+
+
+TEST_CASE("prune_trust_bundles keeps the current bundle and files it did not write", "[inputs][trust]")
+{
+    TempDir t;
+    const Config c = decide_config(t);
+    const TrustDecision a = decide_trust({ cert("/s/1", "PEM-A") }, "", c, "", {}, true);
+    const TrustDecision b = decide_trust({ cert("/s/1", "PEM-B") }, "", c, a.bundle, a.bundles_in_use, false); // runner busy: a stays
+    REQUIRE(a.run);
+    REQUIRE(b.run);
+    REQUIRE(fs::exists(a.bundle));
+    const std::string other = c.bundle_dir + "/other.pem";
+    std::ofstream(other) << "not ours";
+    prune_trust_bundles(c, b.bundle);
+    CHECK_FALSE(fs::exists(a.bundle));
+    CHECK(fs::exists(b.bundle));
+    CHECK(fs::exists(other));
 }
 
 

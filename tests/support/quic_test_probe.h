@@ -6,12 +6,13 @@
 #include <chrono>
 #include <mutex>
 #include <optional>
+#include <vector>
 #include "network_transport_quic.h"
 #include "nst_api.h"
 #include "private/nst.h"
 
 
-// Test-only accessor for the private telemetry and manifest deadlines. NstP
+// Test-only accessor for private transport state and the telemetry and manifest deadlines. NstP
 // befriends this class so QUIC tests can confirm an in-place credential reload
 // preserves the scheduled deadlines.
 class QuicTestProbe
@@ -29,6 +30,19 @@ public:
         return transport.TrustedChain(connection, &chain);
     }
 
+
+    // Closes every connection so the peer is told, unlike the silent shutdown of Stop()
+    static void CloseConnections(nst::NetworkTransportQUIC &transport)
+    {
+        std::vector<HQUIC> connections;
+        {
+            std::scoped_lock lock(transport._mutex);
+            for(const auto &entry : transport._connections)
+                connections.push_back(entry.first);
+        }
+        for(HQUIC connection : connections)
+            transport._api->ConnectionShutdown(connection, QUIC_CONNECTION_SHUTDOWN_FLAG_NONE, 0);
+    }
 
     static std::optional<std::chrono::steady_clock::time_point> TelemetryDeadline(nst::Nst *nst)
     {

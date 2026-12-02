@@ -66,6 +66,21 @@ TEST_CASE("every contract config key is accepted by the parser", "[inputs][confi
 }
 
 
+TEST_CASE("settings_path must be a D-Bus object path", "[inputs][config]")
+{
+    // The channel paths are built from it: a trailing slash or a relative name would give paths GetAll can never be
+    // sent to, and the daemon would retry for good. The root "/" is valid.
+    Config c;
+    std::string err;
+    CHECK_FALSE(parse_config_text("settings_path=/a/b/\n", c, err));
+    CHECK(err.find("settings_path") != std::string::npos);
+    CHECK_FALSE(parse_config_text("settings_path=a/b\n", c, err));
+    CHECK_FALSE(parse_config_text("settings_path=/a//b\n", c, err));
+    REQUIRE(parse_config_text("settings_path=/\n", c, err));
+    CHECK(c.settings_path == "/");
+}
+
+
 TEST_CASE("load_config_file: absent is defaults; directory, unreadable, dangling symlink and FIFO are errors", "[inputs][config]")
 {
     Config c;
@@ -256,7 +271,7 @@ TEST_CASE("the generated key list matches the parser", "[inputs][config]")
             value = "0";
         else if(k == "truststore_busname")
             value = "a.b";
-        else if(k == "truststore_path")
+        else if(k == "truststore_path" || k == "settings_path")
             value = "/a";
         INFO("key " << k);
         CHECK(parse_config_text(k + "=" + value + "\n", c, err));

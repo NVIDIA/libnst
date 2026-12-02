@@ -36,6 +36,15 @@ int request_truststore(sd_bus *bus, const Config &config, sd_bus_slot **slot, sd
  */
 bool parse_truststore_reply(sd_bus_message *reply, const Config &config, std::vector<TrustCertificate> &out, std::string &error);
 
+/** FNV-1a, 64 bit, as 16 hex digits: names a file by its content; not a security property. */
+std::string content_hash(const std::string &text);
+
+/**
+ * Read a regular file whole. False when it cannot be opened, is not a
+ * regular file (errno EINVAL) or a read fails; errno says why.
+ */
+bool read_file(const std::string &path, std::string &text);
+
 /** The CA path for the gateway, or why there is none. */
 struct TrustBundle
 {
@@ -58,6 +67,13 @@ struct TrustBundle
  * way. Runs on the caller's thread: a few kilobytes on a tmpfs.
  */
 TrustBundle write_trust_bundle(std::vector<TrustCertificate> certificates, const Config &config, const std::vector<std::string> &keep);
+
+/**
+ * Remove every trust-*.pem in bundle_dir but current (empty: all of them).
+ * For the daemon once the runner has finished every apply it was handed, so
+ * no start can still read an older bundle; no other file is touched.
+ */
+void prune_trust_bundles(const Config &config, const std::string &current);
 
 /** What the daemon does with one Truststore read (decide_trust). */
 struct TrustDecision

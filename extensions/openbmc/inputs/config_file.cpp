@@ -176,7 +176,13 @@ bool parse_config_text(const std::string &text, Config &config, std::string &err
         else if(key == contract::cfg::settings_busname)
             config.settings_busname = value;
         else if(key == contract::cfg::settings_path)
+        {
+            // The channel paths are built from it: an invalid root ("/a/b/", "a") would give paths GetAll can never
+            // be sent to, and the daemon would retry for good; say which key at load.
+            if(sd_bus_object_path_is_valid(value.c_str()) <= 0)
+                return fail("settings_path: '" + value + "' is not a valid D-Bus object path");
             config.settings_path = value;
+        }
         else if(key == contract::cfg::settings_interface)
             config.settings_interface = value;
         else if(key == contract::cfg::truststore_busname)

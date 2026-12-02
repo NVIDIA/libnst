@@ -19,6 +19,9 @@
 #include <string>
 #include <string_view>
 #include <utility>
+#include "network_transport_tcp.h"
+#include "network_transport_udp.h"
+#include "output.h"
 #include "runtime.h"
 #include "uri.h"
 
@@ -158,8 +161,9 @@ nst_gateway_status_t set_error(nst_gateway_t *gateway, nst_gateway_status_t stat
     return status;
 }
 
+// URI setters pass INVALID_ARGUMENT as error_status: everything they throw, other than allocation failure, rejects the URI.
 template<typename Fn>
-nst_gateway_status_t translate(nst_gateway_t *gateway, Fn &&fn) noexcept
+nst_gateway_status_t translate(nst_gateway_t *gateway, Fn &&fn, nst_gateway_status_t error_status = NST_GATEWAY_STATUS_RUNTIME_ERROR) noexcept
 {
     try
     {
@@ -175,7 +179,7 @@ nst_gateway_status_t translate(nst_gateway_t *gateway, Fn &&fn) noexcept
     }
     catch(const std::exception &error)
     {
-        return set_error(gateway, NST_GATEWAY_STATUS_RUNTIME_ERROR, error.what());
+        return set_error(gateway, error_status, error.what());
     }
     catch(...)
     {
@@ -357,37 +361,52 @@ extern "C" nst_gateway_status_t nst_gateway_set_output_uri(nst_gateway_t *gatewa
     if(uri == nullptr)
         return set_error(gateway, NST_GATEWAY_STATUS_INVALID_ARGUMENT, "output requires a nonnull URI");
 
-    return translate(gateway,
+    return translate(
+        gateway,
         [gateway, uri]
         {
             nst::network::UriParseResult parsed = nst::network::parse_uri(uri);
             if(!parsed)
                 return set_error(gateway, NST_GATEWAY_STATUS_INVALID_ARGUMENT, parsed.message);
 #ifndef NST_DISABLE_QUIC
-            if(parsed.uri.scheme != "udp" && parsed.uri.scheme != "quic")
+            if(parsed.uri.scheme == "quic")
+            {
+                std::scoped_lock lock(gateway->mutex);
+                if(gateway->lifecycle != Lifecycle::CONFIGURING)
+                    return set_error_locked(gateway, NST_GATEWAY_STATUS_INVALID_STATE, "output cannot be changed after start");
+                nst::gateway::OutputConfig output = gateway->config.output;
+                nst::gateway::apply_quic_output_uri(output, parsed.uri);
+                gateway->config.output = std::move(output);
+                gateway->output_configured = true;
+                return NST_GATEWAY_STATUS_OK;
+            }
+            if(parsed.uri.scheme != "udp")
                 return set_error(gateway, NST_GATEWAY_STATUS_INVALID_ARGUMENT, "output URI scheme must be udp or quic");
 #else
             if(parsed.uri.scheme != "udp")
                 return set_error(gateway, NST_GATEWAY_STATUS_INVALID_ARGUMENT, "output URI scheme must be udp");
 #endif
+            // A UDP output only sends, so it neither listens nor takes receive options
             if(parsed.uri.host.empty())
                 return set_error(gateway, NST_GATEWAY_STATUS_INVALID_ARGUMENT, "output URI requires a host");
             if(!parsed.uri.query.empty())
-                return set_error(gateway, NST_GATEWAY_STATUS_INVALID_ARGUMENT, "output URI does not support query options");
+                return set_error(gateway, NST_GATEWAY_STATUS_INVALID_ARGUMENT, "UDP output URI does not support query options");
 
             std::scoped_lock lock(gateway->mutex);
             if(gateway->lifecycle != Lifecycle::CONFIGURING)
                 return set_error_locked(gateway, NST_GATEWAY_STATUS_INVALID_STATE, "output cannot be changed after start");
 #ifndef NST_DISABLE_QUIC
-            if(parsed.uri.scheme == "udp" && has_custom_quic_tls_configuration(gateway->config.output.quic_tls))
+            if(has_custom_quic_tls_configuration(gateway->config.output.quic_tls))
                 return set_error_locked(gateway, NST_GATEWAY_STATUS_INVALID_ARGUMENT, "QUIC TLS configuration cannot be used with a UDP output");
 #endif
 
-            gateway->config.output.transport = parsed.uri.scheme == "quic" ? nst::gateway::OutputTransport::QUIC : nst::gateway::OutputTransport::UDP;
+            gateway->config.output.transport = nst::gateway::OutputTransport::UDP;
+            gateway->config.output.role = nst::network::Role::CONNECT;
             gateway->config.output.endpoint = { std::move(parsed.uri.host), parsed.uri.port };
             gateway->output_configured = true;
             return NST_GATEWAY_STATUS_OK;
-        });
+        },
+        NST_GATEWAY_STATUS_INVALID_ARGUMENT);
 }
 
 #ifndef NST_DISABLE_QUIC
@@ -507,39 +526,66 @@ extern "C" nst_gateway_status_t nst_gateway_add_input(nst_gateway_t *gateway, ch
         [gateway, host, port]
         {
             std::scoped_lock lock(gateway->mutex);
-            return add_input_locked(gateway, {
+            return add_input_locked(gateway, nst::gateway::InputConfig{
                                                  { host, port },
-                                                 nst::gateway::InputTransport::UDP, nst::TcpOptions{}
+                                                 nst::gateway::InputTransport::UDP, nst::TcpOptions(), nst::network::Role::LISTEN, nst::UdpOptions()
             });
         });
 }
 
 
-extern "C" nst_gateway_status_t nst_gateway_add_tcp_input(nst_gateway_t *gateway, char const *uri)
+// Every input setting comes from the URI, parsed by its transport; tcp_only keeps nst_gateway_add_tcp_input's contract
+static nst_gateway_status_t add_uri_input(nst_gateway_t *gateway, char const *uri, bool tcp_only)
 {
     if(gateway == nullptr)
         return NST_GATEWAY_STATUS_INVALID_ARGUMENT;
-    if(ApiCallGuard api_call(gateway); api_call)
-    {
-        if(uri == nullptr)
-            return set_error(gateway, NST_GATEWAY_STATUS_INVALID_ARGUMENT, "TCP input requires a nonnull URI");
+    ApiCallGuard api_call(gateway);
+    if(!api_call)
+        return NST_GATEWAY_STATUS_INVALID_STATE;
+    if(uri == nullptr)
+        return set_error(gateway, NST_GATEWAY_STATUS_INVALID_ARGUMENT, "input requires a nonnull URI");
 
-        return translate(gateway,
-            [gateway, uri]
+    return translate(
+        gateway,
+        [gateway, uri, tcp_only]
+        {
+            const nst::network::UriParseResult parsed = nst::network::parse_uri(uri);
+            if(!parsed)
+                return set_error(gateway, NST_GATEWAY_STATUS_INVALID_ARGUMENT, parsed.message);
+
+            nst::gateway::InputConfig input;
+            if(parsed.uri.scheme == "tcp")
             {
-                const nst::network::UriParseResult parsed = nst::network::parse_uri(uri);
-                if(!parsed)
-                    return set_error(gateway, NST_GATEWAY_STATUS_INVALID_ARGUMENT, parsed.message);
-
                 nst::TcpEndpoint endpoint = nst::parse_tcp_endpoint(parsed.uri, {});
+                input = nst::gateway::InputConfig{ std::move(endpoint.endpoint), nst::gateway::InputTransport::TCP, endpoint.options, endpoint.role, nst::UdpOptions() };
+            }
+            else if(parsed.uri.scheme == "udp" && !tcp_only)
+            {
+                nst::UdpEndpoint endpoint = nst::parse_udp_endpoint(parsed.uri);
+                // The gateway never sends on an input, so a UDP input that connects would receive nothing
                 if(endpoint.role != nst::network::Role::LISTEN)
-                    return set_error(gateway, NST_GATEWAY_STATUS_INVALID_ARGUMENT, "gateway TCP inputs support only the listen role; add listen to the URI query");
+                    return set_error(gateway, NST_GATEWAY_STATUS_INVALID_ARGUMENT, "gateway UDP inputs support only the listen role; add listen to the URI query");
+                input = nst::gateway::InputConfig{ std::move(endpoint.endpoint), nst::gateway::InputTransport::UDP, nst::TcpOptions(), endpoint.role, endpoint.options };
+            }
+            else
+                return set_error(gateway, NST_GATEWAY_STATUS_INVALID_ARGUMENT, tcp_only ? "TCP input URI scheme must be tcp" : "input URI scheme must be udp or tcp");
 
-                std::scoped_lock lock(gateway->mutex);
-                return add_input_locked(gateway, { std::move(endpoint.endpoint), nst::gateway::InputTransport::TCP, endpoint.options });
-            });
-    }
-    return NST_GATEWAY_STATUS_INVALID_STATE;
+            std::scoped_lock lock(gateway->mutex);
+            return add_input_locked(gateway, std::move(input));
+        },
+        NST_GATEWAY_STATUS_INVALID_ARGUMENT);
+}
+
+
+extern "C" nst_gateway_status_t nst_gateway_add_input_uri(nst_gateway_t *gateway, char const *uri)
+{
+    return add_uri_input(gateway, uri, false);
+}
+
+
+extern "C" nst_gateway_status_t nst_gateway_add_tcp_input(nst_gateway_t *gateway, char const *uri)
+{
+    return add_uri_input(gateway, uri, true);
 }
 
 extern "C" nst_gateway_status_t nst_gateway_set_log_callback(nst_gateway_t *gateway, nst_gateway_log_callback_t callback, void *user_data)
