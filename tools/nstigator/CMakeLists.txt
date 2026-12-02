@@ -10,4 +10,5 @@ target_link_libraries(nstigator
     PRIVATE
     fmt::fmt
     nst
+    nst_uri
 )

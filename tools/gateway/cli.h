@@ -5,6 +5,7 @@
 
 #include <array>
 #include <cstdint>
+#include <map>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -14,7 +15,8 @@
 namespace nst::gateway_cli
 {
 
-// UDP inputs use host and port; TCP inputs keep their URI unchanged for the C API.
+// HOST:PORT inputs use host and port; URI inputs keep their URI unchanged for the C API.
+// tcp marks --tcp-input, whose URI must use tcp://.
 struct Endpoint
 {
     std::string host;
@@ -35,12 +37,8 @@ struct Config
     uint32_t udp_receive_buffer_size = 0;
     std::optional<std::array<uint8_t, 16>> system_uuid;
 #ifndef NST_DISABLE_QUIC
-    std::string quic_ca_path;
-    std::string quic_client_certificate_path;
-    std::string quic_client_key_path;
-    std::string quic_server_name;
+    std::map<std::string_view, std::string> quic_tls_overrides;
     std::optional<nst_gateway_quic_mode_t> quic_mode;
-    bool quic_tls_configured = false;
 #endif
     bool debug = false;
 };

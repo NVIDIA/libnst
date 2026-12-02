@@ -1,78 +1,42 @@
 # Contributing to libnst
 
-Thanks for contributing to `libnst`, the NVIDIA Streaming Telemetry (NST) C++
-telemetry protocol library used by the broader Zapp project.
+Thanks for contributing to `libnst`, the NVIDIA Streaming Telemetry (NST) C
+and C++ client library.
 
-`libnst` lives in the zapp monorepo under `libnst/`. The overall contribution
-workflow and commit conventions are the same as the rest of the repo; see the
-monorepo's top-level `CONTRIBUTING.md`. This document covers the
-libnst-specific build and validation commands and the Developer Certificate of
-Origin (DCO) sign-off required for every contribution. Changes are proposed as
-GitHub pull requests against `main`.
+This document covers the build and validation commands to run before
+submitting a change, and the Developer Certificate of Origin (DCO) sign-off
+required for every contribution.
 
 ## Local setup and validation
 
-Use [`README.md`](README.md) as the source of truth for build, test, and runtime
-usage instructions. Run all commands from the **repo root**; Bazel is the primary
-entry point (it drives the CMake build):
+Use [`README.md`](README.md) as the source of truth for build, test, and
+runtime usage instructions, including the required host tools.
+
+After cloning, populate the third-party submodules. Do not pass
+`--recursive`; libnst does not use MsQuic's nested submodules.
 
 ```bash
-bazel run  //libnst:build     # Release build + package
-bazel test //libnst:test      # unit tests (ctest)
-bazel test //libnst:lint      # clang-format + clang-tidy + cppcheck
-bazel run  //libnst:format    # apply formatting fixes
-bazel run  //libnst:clean     # remove CMake trees + run `bazel clean`
+git submodule update --init
 ```
 
-`bazel clean` on its own only clears Bazel's output base. `bazel run
-//libnst:clean` does a full reset: it removes the CMake trees under
-`libnst/_out/` and `libnst/build/` and then runs `bazel clean` for you.
-
-Install the pre-commit hooks so formatting, license headers and other checks
-run automatically before each commit:
+Configure a Debug build, build it, and run the unit tests:
 
 ```bash
-pre-commit install
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Debug
+cmake --build build
+cd build && ctest --output-on-failure
 ```
 
-If you prefer to drive CMake directly (for example when debugging the CMake
-configuration itself), the equivalent out-of-source build is:
+From the same build directory, run the gateway process integration test,
+which is not registered with CTest, and check that the API documentation
+still builds (requires Doxygen):
 
 ```bash
-cmake -S libnst -B libnst/_out/cmake -DCMAKE_BUILD_TYPE=Debug
-cmake --build libnst/_out/cmake
-cd libnst/_out/cmake && ctest --output-on-failure
+cmake --build . --target run_gateway_integration_test
+cmake --build . --target doxygen
 ```
 
-Update license headers:
-
-Check for license header violations:
-
-```bash
-scripts/license/licenser.py --check --base-ref origin/main
-```
-
-Apply license header fixes:
-
-```bash
-scripts/license/licenser.py --base-ref origin/main
-```
-
-## CI expectations
-
-CI validates pull requests with checks including:
-
-- formatting
-- license headers
-- unit tests (`test_nst` / `ctest`)
-- sanitizer, valgrind, and fuzz test jobs
-- packaging and additional security/compliance scans
-
-CI checks are continuously evolving as the project matures.
-Passing CI is a prerequisite for human review.
-
-Running the commands in this document before opening a merge request helps
-keep review cycles short.
+Add or update tests for behavior changes.
 
 ## Signing your work (DCO)
 

@@ -3,73 +3,57 @@
 libnst is the NVIDIA Streaming Telemetry (NST) client library: the C and C++
 API that producers use to publish telemetry to the NST pipeline.
 
-> **Note:** libnst is part of the [zapp](../README.md) monorepo. Build and test
-> it from the **repo root** with the `//libnst:...` Bazel targets (there is a
-> single Bazel root and a single CI pipeline for the whole monorepo). The
-> FlatBuffers code generated from the NST schemas is committed under
-> `api/generated/`, so the build needs neither the `.fbs` schemas nor `flatc`
-> (see [Regenerating FlatBuffers code](#regenerating-flatbuffers-code)).
+The FlatBuffers code generated from the NST schemas and the compiled sensor
+schema databases are committed to this repository, so the build needs neither
+the `.fbs` schemas nor `flatc` (see
+[Generated FlatBuffers code](#generated-flatbuffers-code)).
 
 ## Building
 
-Bazel is the primary build and test entry point. Install
-[Bazelisk](https://github.com/bazelbuild/bazelisk) (it reads the repo-root
-`.bazelversion` and fetches the pinned Bazel automatically) as `bazel`, and run
-the commands below from the **repo root**.
+libnst is built, tested, installed, and packaged with CMake.
 
-Because Bazel drives the existing CMake build under the hood rather than
-compiling directly, the following **host tools must also be installed**. The
-shared CI image's common libnst toolchain is defined in
-[`build/ci/Dockerfile`](../build/ci/Dockerfile). Specialized targets require
-the additions called out below:
+### Getting the source
 
-- **Build toolchain:** a C/C++ compiler (`build-essential` / gcc or clang),
-  `cmake`, `make`, `pkg-config`, `git` and `curl`.
-- **Tests & coverage:** `gcovr` (for `//libnst:coverage`).
-- **Memory check:** `valgrind` (for `//libnst:valgrind`).
-- **Lint:** `clang-format-18`, `clang-tidy-18` and `cppcheck` (for `//libnst:lint`).
-- **Docs:** `doxygen` and `graphviz` (for `//libnst:doxygen`). The PDF target
-  `//libnst:doxygen-pdf` additionally needs a LaTeX toolchain (`doxygen-latex`,
-  `texlive-latex-recommended`, `texlive-fonts-recommended`, `latexmk`).
-- **Sanitizer/fuzz builds:** `clang` plus `libc++`/`compiler-rt`
-  (for the asan/tsan/fuzz targets).
-- **arm64 cross build:** the `aarch64-linux-gnu` gcc/g++ toolchain
-  (for `//libnst:build-arm64`).
+libnst builds against the pinned third-party sources under `third_party/`
+(see [Third-party dependencies and licenses](#third-party-dependencies-and-licenses)).
+How they get there depends on where the source comes from:
 
-Pinned fmt, FlatBuffers, Catch2, MsQuic, and OpenSSL sources live in
-`third_party/`. OpenSSL is `third_party/openssl`; the CMake build points
-MsQuic at it and never uses MsQuic's own `submodules/openssl` checkout.
-The CMake build uses those trees and does not download them.
+- In a git checkout of this repository they are git submodules. Populate them
+  after cloning:
 
-```bash
-bazel run  //libnst:build       # Release build + CPack package (under libnst/_out/cmake/)
-bazel test //libnst:test        # unit tests (ctest)
-bazel test //libnst:coverage    # unit tests + gcovr coverage report
-bazel test //libnst:lint        # clang-format + clang-tidy + cppcheck
-bazel run  //libnst:format      # apply clang-format in place
-bazel run  //libnst:doxygen     # generate HTML/XML API documentation
-bazel run  //libnst:doxygen-pdf # generate docs + build the API PDF (needs LaTeX)
-bazel test //libnst:e2e         # QA functional end-to-end tests
-bazel test //libnst:valgrind    # memcheck the C++ unit tests
-bazel run  //libnst:build-arm64 # cross-compiled aarch64 release package
-bazel run  //libnst:clean       # remove CMake trees + run `bazel clean`
-```
+  ```bash
+  git submodule update --init
+  ```
 
-Run `bazel query //libnst/...` to see every available target. The build/test
-targets shell out to CMake and write their build trees under `libnst/_out/`, so
-they run locally (outside the Bazel sandbox); this is expected. The whole
-monorepo's tests, including these, are also reachable from the root aggregate
-targets `//:all_tests` and `//:e2e`.
+  Do not pass `--recursive`: MsQuic declares nested submodules of its own,
+  and libnst does not use them.
 
-`bazel clean` on its own only clears Bazel's output base, not the CMake trees
-under `libnst/_out/`. Use `bazel run //libnst:clean` for a full reset: it
-removes `_out/` and `build/` and then runs `bazel clean` for you.
+- The release source tarball (`libnst-<version>-linux-source.tar.gz`) vendors
+  the same sources as plain directories, so it needs no git and builds
+  offline.
 
-## Standalone CMake (external consumers)
+The CMake build uses those trees and does not download them. OpenSSL is
+`third_party/openssl` in a git checkout and
+`third_party/msquic/submodules/openssl` in the release tarball; the build
+finds either and points MsQuic at it.
 
-The project also follows standard CMake practices for consumers that do not use
-Bazel (for example the OpenBMC recipe below). Out-of-source builds are
-recommended.
+### Host tools
+
+- **Build toolchain:** a C/C++ compiler (gcc or clang), CMake 3.23 or newer,
+  `make`, `pkg-config`, and `git` (for the submodules). Clang builds also
+  require the `libc++` development headers and libraries.
+- **Tests:** GNU coreutils `env` and `stdbuf`, and the `openssl` command when
+  QUIC is enabled. Tests and QUIC are on by default, so configuring fails
+  without them unless `-DNST_ENABLE_TESTS=OFF` is set.
+- **Docs:** `doxygen` and `graphviz` (for the `doxygen` target).
+- **Sanitizer and fuzz builds:** `clang` plus `libc++`/`compiler-rt`. Fuzz
+  targets are enabled with `-DNST_ENABLE_FUZZING=ON`.
+- **arm64 cross build:** the `aarch64-linux-gnu` gcc/g++ toolchain, used with
+  `-DCMAKE_TOOLCHAIN_FILE=cmake/toolchain-aarch64.cmake`.
+
+### Configure and build
+
+Out-of-source builds are recommended.
 
 ```bash
 mkdir build && cd build
@@ -101,48 +85,26 @@ only sends UDP or TCP, such as an HMC, configures with
 - In-tree targets and the pkg-config `Cflags` carry `-DNST_DISABLE_QUIC`;
   `nst_gateway.h` hides its QUIC declarations under that macro.
 - The OpenBMC extension and the gateway benchmarks need QUIC, so configuring
-  them with `NST_ENABLE_QUIC=OFF` fails. The source package, which vendors
-  MsQuic and OpenSSL, is only offered by builds with QUIC.
+  them with `NST_ENABLE_QUIC=OFF` fails. The release source tarball, which
+  vendors MsQuic and OpenSSL, is only produced by builds with QUIC.
 
-### Regenerating FlatBuffers code
+### Generated FlatBuffers code
 
-The build uses FlatBuffers output committed to this repository:
+The build uses FlatBuffers output that is generated upstream and committed to
+this repository:
 
 - `api/generated/v1/*_generated.h`: C++ generated from the NST `.fbs` schemas
 - `api/generated/flatbuffers/`: the header-only FlatBuffers runtime those
   headers include
 - `schema_db/<name>.bin`: schema databases compiled from `schema_db/<name>.json`
 
-From the repository root, regenerate these files after editing a NST schema
-or a `schema_db/*.json` file, or after updating `third_party/flatbuffers`.
-Commit the regenerated files. CI runs the second command to verify that the
-checked-in artifacts match the pinned FlatBuffers submodule and schema inputs.
-
-```bash
-bazel run //libnst:generate_flatbuffers
-bazel test //libnst:check_flatbuffers
-```
-
-For a native build configured with `NST_FBS_DIR` and `third_party/flatbuffers`
-available, CMake offers the same targets. `NST_FBS_DIR` defaults to
-`../api/flatbuffer` relative to the libnst source directory. Set it with `-D`
-when the schemas are in a separate checkout.
-
-```bash
-cmake -S libnst -B /tmp/libnst-flatbuffers
-cmake --build /tmp/libnst-flatbuffers --target nst_generate_flatbuffers
-cmake --build /tmp/libnst-flatbuffers --target nst_check_flatbuffers
-```
-
-Both targets build `flatc` from `third_party/flatbuffers` and copy that tree's
-runtime headers into the generation directory. Only the regeneration target
-updates the source tree.
+Do not edit these files by hand. The build never runs `flatc`.
 
 ### System dependencies
 
 Two options let a distribution link what it already packages instead of the
-vendored trees. Both default to OFF, so the Bazel build, CI and the source
-package are unchanged.
+pinned trees. Both default to OFF, so the default build uses the submodule or
+vendored trees.
 
 - `NST_USE_SYSTEM_DEPS=ON` takes fmt (11 or newer) from `find_package`.
 - `NST_USE_SYSTEM_MSQUIC=ON` links the installed MsQuic package
@@ -165,14 +127,10 @@ package are unchanged.
   | `NST_USE_SYSTEM_MSQUIC` | `OFF` | Link the installed MsQuic package instead of building the vendored trees |
   | `NST_SYSTEM_MSQUIC_VERSION` | none, required when ON | Version of the installed MsQuic as stated by the packager; accepted when its major.minor equals the pin's (`2.6.x`), refused otherwise |
 
-  Two limitations in this version. A static libnst with the installed MsQuic
-  is refused at configure time (build shared, or use the vendored MsQuic): the
-  installed `.pc` files would have to carry the MsQuic library directory for
-  static consumers, which this version does not do. The source package of a
-  system-MsQuic build vendors `third_party/msquic` and `third_party/openssl`
-  when the checkout has them; when they are absent the source-package targets
-  (`nst_stage_minimal_source_dist`, `nst_package_source`) are not defined
-  and the configure step says so.
+  A static libnst with the installed MsQuic is refused at configure time
+  (build shared, or use the vendored MsQuic): the installed `.pc` files would
+  have to carry the MsQuic library directory for static consumers, which this
+  version does not do.
 
   The version probe has its own cases, run by ctest as
   `test_cmake_msquic_system_probe` (standalone:
@@ -202,7 +160,7 @@ Library and gateway statistics are disabled by default. Enable them explicitly
 for benchmarking:
 
 ```bash
-cmake -S libnst -B /tmp/nst-statistics -DNST_ENABLE_STATISTICS=ON
+cmake -S . -B /tmp/nst-statistics -DNST_ENABLE_STATISTICS=ON
 cmake --build /tmp/nst-statistics
 ```
 
@@ -376,10 +334,9 @@ The database is authored as JSON, described by
 NVIDIA's database is
 [`schema_db/nvidia-5703.json`](schema_db/nvidia-5703.json).
 Every database in `schema_db/` (each `*.json` except the JSON Schema) is
-compiled into a FlatBuffer, `<name>.bin`, that is committed next to it and
-installed with the library under `share/libnst/`, so libnst needs no JSON
-parser. After editing a database, regenerate the `.bin` (see
-[Regenerating FlatBuffers code](#regenerating-flatbuffers-code)).
+compiled upstream into a FlatBuffer, `<name>.bin`, that is committed next to it
+and installed with the library under `share/libnst/`, so libnst needs no JSON
+parser (see [Generated FlatBuffers code](#generated-flatbuffers-code)).
 
 - `SensorSpecs` define sensor classes: unit (`pldm.<name>` or
   `redfish.<name>` from `nst.fbs`) and wire type.
@@ -596,8 +553,8 @@ without an error.
 An application can let a controller change selected settings, called knobs,
 over a TCP connection that is separate from telemetry. Only CPU and GPU power
 limits in watts are supported.
-The wire format is defined in the zapp repository's
-[`api/flatbuffer/actuation/v1/actuation.fbs`](../api/flatbuffer/actuation/v1/actuation.fbs).
+The wire format is the actuation FlatBuffers schema, generated into
+[`api/generated/v1/actuation_generated.h`](api/generated/v1/actuation_generated.h).
 
 ```cpp
 auto nst = nst::Nst::Create();
@@ -925,33 +882,26 @@ so the listener binds where the client sends (for example
 ## Third-party dependencies and licenses
 
 libnst itself is Apache-2.0 (see [LICENSE](LICENSE)). It builds against the
-pinned third-party sources below. Each one is a git submodule under
-`third_party/`, declared in this repository's `.gitmodules`, and its upstream
-license text is also copied verbatim into `third_party/licenses/`.
+pinned third-party sources below. In a git checkout each one is a git
+submodule under `third_party/`, and its upstream license text is also copied
+verbatim into `third_party/licenses/`.
 
 | Dependency | Version | License | Submodule path | Upstream license file | Bundled license copy | Used for |
 | --- | --- | --- | --- | --- | --- | --- |
 | fmt | 12.2.0 | MIT | `third_party/fmt` | `third_party/fmt/LICENSE` | `third_party/licenses/fmt-LICENSE.txt` | Formatting, linked statically |
-| FlatBuffers | 25.12.19 | Apache-2.0 | `third_party/flatbuffers` | `third_party/flatbuffers/LICENSE` | `third_party/licenses/flatbuffers-LICENSE.txt` | Header-only runtime, committed under `api/generated/flatbuffers/`; `flatc` only to regenerate committed code |
+| FlatBuffers | 25.12.19 | Apache-2.0 | `third_party/flatbuffers` | `third_party/flatbuffers/LICENSE` | `third_party/licenses/flatbuffers-LICENSE.txt` | Header-only runtime, committed under `api/generated/flatbuffers/` |
 | Catch2 | 3.16.1 | BSL-1.0 | `third_party/Catch2` | `third_party/Catch2/LICENSE.txt` | `third_party/licenses/catch2-LICENSE.txt` | Unit tests only |
 | MsQuic | 2.6.4 | MIT | `third_party/msquic` | `third_party/msquic/LICENSE` | `third_party/licenses/msquic-LICENSE.txt` | QUIC transport (`NST_ENABLE_QUIC=ON`) |
 | OpenSSL | 3.6.5 | Apache-2.0 | `third_party/openssl` | `third_party/openssl/LICENSE.txt` | `third_party/licenses/openssl-LICENSE.txt` | TLS for MsQuic (`NST_ENABLE_QUIC=ON`) |
 
-After cloning, populate the submodules without `--recursive`:
+In a git checkout, populate the submodules with
+`git submodule update --init` (no `--recursive`). MsQuic declares nested
+submodules of its own (`clog`, `googletest`, `openssl`, `quictls`, and
+`xdp-for-windows`). libnst does not use them, and they are not part of the
+release source tarball.
 
-```bash
-git clone https://github.com/NVIDIA/libnst.git
-cd libnst
-git submodule update --init
-```
-
-MsQuic declares nested submodules of its own (`clog`, `googletest`, `openssl`,
-`quictls`, and `xdp-for-windows`). libnst does not use them, and they are not
-part of the source tarball. Avoid `git clone --recurse-submodules` and
-`git submodule update --init --recursive`, which fetch them anyway.
-
-The source tarball built by `nst_package_source` copies only the fmt, Catch2,
-MsQuic, and OpenSSL trees under `third_party/`, rather than shipping them as
+The release source tarball vendors the fmt, Catch2, MsQuic, and OpenSSL
+trees under `third_party/` as plain directories, rather than shipping them as
 submodules. In that tarball, the OpenSSL release tree is staged at
 `third_party/msquic/submodules/openssl/`, where the MsQuic build expects it.
 The tarball does not include the FlatBuffers source tree. It ships only the
@@ -978,9 +928,8 @@ A layer that packages fmt and MsQuic itself passes
 "System dependencies" above) and gets a libnst that links the platform
 OpenSSL through the packaged MsQuic.
 
-The recipe expects the **source distribution tarball** produced by
-`cmake --build . --target nst_package_source` (for example
-`libnst-0.1.0-linux-source.tar.gz`), not a raw git checkout. The tarball
+The recipe expects the **release source tarball**
+(`libnst-<version>-linux-source.tar.gz`), not a raw git checkout. The tarball
 contains the generated C++ and FlatBuffers runtime headers under
 `api/generated/`, the compiled schema databases as `schema_db/*.bin`, and the
 pinned dependency sources under `third_party/`. It does not include `.fbs`

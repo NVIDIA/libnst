@@ -7,6 +7,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <deque>
 #include <exception>
@@ -377,6 +378,8 @@ int main(int argc, char *argv[])
         transport->SetPacketSize(MAX_PACKET_SIZE);
         transport->Start();
         fmt::print("waiting for an actuation announcement on {}\n", options->url);
+        // Scripts wait for this line before starting libnst, also when stdout is not a terminal.
+        std::fflush(stdout);
 
         // A gateway forwards the announcements of every host; wait until each named device is announced
         std::vector<wire::UUID> awaited = named_devices(*options);

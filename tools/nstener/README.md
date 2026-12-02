@@ -44,15 +44,29 @@ libnst_gateway.
 
 ```text
 nstener [--transport udp|tcp|quic] [--port|-p <port>]
-       [--host|-b <bind_address>] [--cert <file> --key <file>]
-       [--ca <file>] [--quic-mode datagram|stream]
+       [--host|-b <bind_address>] [--connect]
+       [--cert <file> --key <file>] [--ca <file>]
+       [--server-name <name>] [--quic-mode datagram|stream]
        [--summary|-q] [--print-timestamps|-t]
 ```
 
 `nstener` defaults to UDP on `0.0.0.0:9091`. Select TCP with
-`--transport tcp`, or QUIC with `--transport quic`. QUIC requires
+`--transport tcp`, or QUIC with `--transport quic`. A QUIC listener requires
 `--cert` and `--key`. `--ca` makes the listener require a client
 certificate. `--quic-mode` is `datagram` (the default) or `stream`.
+
+`--connect` reverses the role for TCP and QUIC: `nstener` connects to a
+publisher listening at `--host` and `--port` (for example libnst with
+`tcp://...?listen`, or a gateway whose QUIC output listens) and reconnects
+when it drops. With QUIC, `--ca` then verifies the server, `--cert` and `--key`
+are an optional client certificate, and `--server-name` overrides the TLS
+server name. The startup line reads `nstener connecting to` instead of
+`nstener listening on`.
+
+Each manifest `Sensor` line and each `Timeseries` line ends with
+`device_urn=`, the 32 hex digits of the device's 16 wire bytes (the form
+`actuate` prints), and instance arrays sent in interval mode add a
+`first_instance_interval_ms:` line.
 Missing or unknown transport values are rejected. TCP uses libnst's
 container handshake and payload framing without TLS. Ports must be in
 the range 1024-65535.

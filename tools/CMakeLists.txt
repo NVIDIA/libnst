@@ -36,4 +36,4 @@ if(NST_BUILD_NSTOSCOPE)
 endif()
 
 install(TARGETS nstener COMPONENT libnst)
-install(TARGETS nstener nstigator COMPONENT libnst_qa)
+install(TARGETS nstener nstigator actuate COMPONENT libnst_qa)
