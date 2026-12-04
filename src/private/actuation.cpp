@@ -62,21 +62,21 @@ std::string Actuation::GetEndpointURL() const
 }
 
 
-void Actuation::SetPowerKnobs(const DeviceURN &urn, KnobType type, std::vector<DeviceLocator> knob_devices, PowerKnobCallback callback)
+void Actuation::SetPowerKnobs(const DeviceURN &urn, KnobType type, std::vector<DeviceLocator> knob_devices, PowerKnobCallback callback, PowerKnobQueryCallback query)
 {
     if(type != KnobType::CPU_POWER && type != KnobType::GPU_POWER)
         throw_error("unsupported knob type: {}", static_cast<int>(type));
     std::sort(knob_devices.begin(), knob_devices.end());
     if(std::adjacent_find(knob_devices.begin(), knob_devices.end()) != knob_devices.end())
         throw_error("duplicate knob device");
-    if(!knob_devices.empty() && !callback)
+    if(!knob_devices.empty() && !callback && !query)
         throw_error("knob callback is required");
 
     std::scoped_lock lock(_configMutex);
     RethrowFailure();
     auto devices = _state->devices;
     if(!knob_devices.empty())
-        devices[urn][type] = PowerKnobs{ std::move(knob_devices), std::move(callback) };
+        devices[urn][type] = PowerKnobs{ std::move(knob_devices), std::move(callback), std::move(query) };
     else if(const auto device = devices.find(urn); device != devices.end())
     {
         device->second.erase(type);
@@ -190,9 +190,17 @@ void Actuation::OnConnection(NetworkTransport &transport, const NetworkPeer &pee
 
 void Actuation::OnReceive(NetworkTransport &transport, const NetworkPeer &peer, uint32_t iana_id, uint32_t payload_type_id, const uint8_t *data, uint16_t size)
 {
-    const auto request = ActuationRequest::Parse(iana_id, payload_type_id, data, size);
-    if(!request)
-        return;
+    if(auto request = ActuationRequest::Parse(iana_id, payload_type_id, data, size))
+        Execute(transport, peer, std::make_shared<const ActuationRequest>(std::move(*request)));
+    else if(auto query = QueryRequest::Parse(iana_id, payload_type_id, data, size))
+        Execute(transport, peer, std::make_shared<const QueryRequest>(std::move(*query)));
+}
+
+
+// Runs each knob's callback outside the lock; a closure between knobs completes the request early.
+template<typename Request>
+void Actuation::Execute(NetworkTransport &transport, const NetworkPeer &peer, std::shared_ptr<const Request> request)
+{
     std::shared_ptr<const ActuationState> state;
     {
         std::scoped_lock lock(_stateMutex);
@@ -200,7 +208,8 @@ void Actuation::OnReceive(NetworkTransport &transport, const NetworkPeer &peer, 
         if(&transport != _transport.get())
             return;
         state = _state;
-        _pending = PendingRequest{ &transport, peer, request->RequestID(), std::vector<uint8_t>(request->KnobCount(), static_cast<uint8_t>(ActuationStatus::NETWORK_ERROR)) };
+        _pending = PendingRequest{ &transport, peer, Request::RESPONSE_TYPE_ID, [request](const std::vector<KnobResult> &results) { return request->Response(results); },
+            std::vector<KnobResult>(request->KnobCount()) };
     }
     for(size_t index = 0; index < request->KnobCount(); ++index)
     {
@@ -210,11 +219,11 @@ void Actuation::OnReceive(NetworkTransport &transport, const NetworkPeer &peer, 
                 return;
             // Passing this check commits the callback; it may enter application code after closure.
         }
-        const ActuationStatus status = request->ApplyKnob(*state, index);
+        const KnobResult result = request->Execute(*state, index);
         std::scoped_lock lock(_stateMutex);
         if(!_pending || &transport != _transport.get())
             return;
-        _pending->_statuses[index] = static_cast<uint8_t>(status);
+        _pending->_results[index] = result;
     }
     std::scoped_lock lock(_stateMutex);
     if(_pending && &transport == _transport.get())
@@ -226,9 +235,9 @@ void Actuation::CompleteRequest()
 {
     const PendingRequest pending = std::move(*_pending);
     _pending.reset();
-    const auto response = encode_actuation_response(pending._requestId, pending._statuses);
+    const auto response = pending._encode(pending._results);
     if(response)
-        send_payload(*pending._transport, pending._peer, PAYLOAD_TYPE_ACTUATION_RESPONSE_V1, *response);
+        send_payload(*pending._transport, pending._peer, pending._responseTypeId, *response);
 }
 
 

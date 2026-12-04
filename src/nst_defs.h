@@ -36,10 +36,12 @@ constexpr uint32_t IANA_OCP_ID = 42623;
 constexpr uint32_t PAYLOAD_TYPE_TIMESERIES_V1 = 1;
 constexpr uint32_t PAYLOAD_TYPE_SENSOR_MANIFEST_V1 = 2;
 constexpr uint32_t PAYLOAD_TYPE_AGGREGATE_TIMESERIES_V1 = 3;
-// Actuation control channel payloads (IANA_NVIDIA_ID), spec Section 19
+// Actuation and query control channel payloads (IANA_NVIDIA_ID), spec Section 19
 constexpr uint32_t PAYLOAD_TYPE_ACTUATION_ANNOUNCEMENT_V1 = 2001;
 constexpr uint32_t PAYLOAD_TYPE_ACTUATION_REQUEST_V1 = 2002;
 constexpr uint32_t PAYLOAD_TYPE_ACTUATION_RESPONSE_V1 = 2003;
+constexpr uint32_t PAYLOAD_TYPE_QUERY_REQUEST_V1 = 2004;
+constexpr uint32_t PAYLOAD_TYPE_QUERY_RESPONSE_V1 = 2005;
 
 /**
  * @brief Payload header structure for individual payloads within NST containers

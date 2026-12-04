@@ -111,6 +111,26 @@ static void append_json_string(std::string &out, std::string_view text)
 }
 
 
+// Writes the 16 wire bytes of a DeviceURN, each field little-endian, as UUID text
+static void append_uuid(std::string &out, const DeviceURN &urn)
+{
+    std::array<uint8_t, 16> bytes{};
+    for(size_t index = 0; index < 4; ++index)
+    {
+        bytes[index] = static_cast<uint8_t>(urn.iana_id >> (8U * index));
+        bytes[4 + index] = static_cast<uint8_t>(urn.schema_id >> (8U * index));
+    }
+    for(size_t index = 0; index < 8; ++index)
+        bytes[8 + index] = static_cast<uint8_t>(urn.device_id >> (8U * index));
+    for(size_t index = 0; index < bytes.size(); ++index)
+    {
+        if(index == 4 || index == 6 || index == 8 || index == 10)
+            out += '-';
+        fmt::format_to(std::back_inserter(out), "{:02x}", bytes[index]);
+    }
+}
+
+
 static void append_json_member(std::string &out, std::string_view key, const flatbuffers::String *value)
 {
     if(!value)
@@ -443,8 +463,10 @@ std::string SchemaDatabaseP::ToJson(const std::vector<DeviceURN> &devices) const
             continue;
         listed.push_back(urn);
 
-        fmt::format_to(std::back_inserter(out), "{}\"{:08x}-{:04x}-{:04x}-{:04x}-{:012x}\":{{\"schemaId\":\"{}\"", separator, urn.iana_id, urn.schema_id >> 16U, urn.schema_id & 0xFFFFU,
-            urn.device_id >> 48U, urn.device_id & 0xFFFFFFFFFFFFULL, root->schema->Id());
+        out += separator;
+        out += '"';
+        append_uuid(out, urn);
+        fmt::format_to(std::back_inserter(out), "\":{{\"schemaId\":\"{}\"", root->schema->Id());
         if(root->instance)
         {
             out += ",\"instance\":";

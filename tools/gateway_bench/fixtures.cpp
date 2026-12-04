@@ -33,6 +33,13 @@ uint64_t monotonic_ns()
     return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
 }
 
+uint64_t source_device_id(uint32_t source)
+{
+    const uint64_t device_id = static_cast<uint64_t>(source) + 1;
+    return ((device_id >> 6U) << 8U) | 0x80U | (device_id & 0x3FU);
+}
+
+
 Fixture make_fixture(size_t sensors, uint32_t source)
 {
     if(sensors == 0 || sensors > UINT16_MAX)
@@ -55,13 +62,13 @@ Fixture make_fixture(size_t sensors, uint32_t source)
         readings.push_back(
             protocol::CreateReading(builder, static_cast<int32_t>(sensor), protocol::WindowReadings_NONE, 0, protocol::InstanceReadings_InstanceReadingsArrayFloat64, instances.Union()));
     }
-    const protocol::DeviceURN urn(protocol::Namespace(IANA_NVIDIA_ID, 0x8000), 0x8000000000000000ULL | (static_cast<uint64_t>(source) + 1));
+    const protocol::DeviceURN urn(protocol::Namespace(IANA_NVIDIA_ID, 0x00800000), source_device_id(source));
     builder.Finish(protocol::CreateTimeseries(builder, &urn, builder.CreateVector(readings)));
     const size_t payload_start = fixture.data.size() + sizeof(PayloadHeader);
     const auto *timeseries = flatbuffers::GetRoot<protocol::Timeseries>(builder.GetBufferPointer());
     for(const auto *reading : *timeseries->readings())
     {
-        const auto *values = reading->instance_as_InstanceReadingsArrayFloat64()->items()->Get(0)->values();
+        const auto *values = reading->instances_as_InstanceReadingsArrayFloat64()->items()->Get(0)->values();
         fixture.value_offsets.push_back(payload_start + reinterpret_cast<const uint8_t *>(values->Data()) - builder.GetBufferPointer());
     }
     append_payload(fixture.data, IANA_OCP_ID, PAYLOAD_TYPE_TIMESERIES_V1, builder.GetBufferPointer(), builder.GetSize());

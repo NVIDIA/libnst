@@ -46,8 +46,17 @@ struct KnobRequest
     float watts;
 };
 
+struct KnobQuery
+{
+    wire::KnobType type;
+    DeviceURN urn;
+    DeviceLocator device;
+};
+
 using Call = std::tuple<KnobType, DeviceLocator, float>;
 using Descriptor = std::tuple<wire::KnobType, DeviceURN, DeviceLocator>;
+/// Status, returned knob type, and value of one queried knob
+using Reading = std::tuple<wire::StatusCode, wire::UKnob, float>;
 
 // Records callback invocations from any thread and answers with a per-locator status.
 class Recorder
@@ -64,10 +73,36 @@ public:
         };
     }
 
+    // Reads the value set by Value(), or the last one actuated; queries are recorded with a zero value.
+    nst::PowerKnobQueryCallback Query(KnobType type)
+    {
+        return [this, type](const DeviceLocator &device, float &watts)
+        {
+            std::scoped_lock lock(_mutex);
+            _queries.emplace_back(type, device, 0.0F);
+            const auto value = _values.find(device);
+            watts = value == _values.end() ? 0.0F : value->second;
+            const auto status = _statuses.find(device);
+            return status == _statuses.end() ? ActuationStatus::OK : status->second;
+        };
+    }
+
     void Answer(const DeviceLocator &device, ActuationStatus status)
     {
         std::scoped_lock lock(_mutex);
         _statuses[device] = status;
+    }
+
+    void Value(const DeviceLocator &device, float watts)
+    {
+        std::scoped_lock lock(_mutex);
+        _values[device] = watts;
+    }
+
+    std::vector<Call> Queries()
+    {
+        std::scoped_lock lock(_mutex);
+        return _queries;
     }
 
     std::vector<Call> Calls()
@@ -79,14 +114,18 @@ public:
 private:
     std::mutex _mutex;
     std::vector<Call> _calls;
+    std::vector<Call> _queries;
     std::map<DeviceLocator, ActuationStatus> _statuses;
+    std::map<DeviceLocator, float> _values;
 };
 
 }
 
 using actuation_test::Call;
 using actuation_test::Descriptor;
+using actuation_test::KnobQuery;
 using actuation_test::KnobRequest;
+using actuation_test::Reading;
 using actuation_test::Recorder;
 
 constexpr uint32_t IANA_ID = 32473;
@@ -205,12 +244,12 @@ static const wire::ActuationResponse *ResponseOf(const std::optional<Bytes> &rep
 }
 
 
-static std::vector<wire::ActuationStatusCode> StatusesOf(const wire::ActuationResponse &response)
+static std::vector<wire::StatusCode> StatusesOf(const wire::ActuationResponse &response)
 {
     REQUIRE(response.knob_statuses());
-    std::vector<wire::ActuationStatusCode> statuses;
+    std::vector<wire::StatusCode> statuses;
     for(const uint8_t status : *response.knob_statuses())
-        statuses.push_back(static_cast<wire::ActuationStatusCode>(status));
+        statuses.push_back(static_cast<wire::StatusCode>(status));
     return statuses;
 }
 
@@ -228,14 +267,48 @@ static std::vector<Descriptor> DescriptorsOf(const wire::ActuationAnnouncement &
 }
 
 
-// DEVICE_A has one CPU knob; DEVICE_B has two GPU knobs.
+static Bytes QueryBody(uint64_t request_id, const std::vector<KnobQuery> &queries)
+{
+    flatbuffers::FlatBufferBuilder builder;
+    std::vector<flatbuffers::Offset<wire::KnobDescriptor>> requests;
+    for(const KnobQuery &query : queries)
+    {
+        const wire::DeviceLocator device = WireDevice(query.urn, query.device);
+        requests.push_back(wire::CreateKnobDescriptor(builder, query.type, &device));
+    }
+    builder.Finish(wire::CreateQueryRequestDirect(builder, request_id, &requests));
+    return Bytes(builder.GetBufferPointer(), builder.GetBufferPointer() + builder.GetSize());
+}
+
+
+static std::vector<Reading> ReadingsOf(const wire::QueryResponse &response)
+{
+    REQUIRE(response.responses());
+    REQUIRE(response.knob_statuses());
+    REQUIRE(response.responses()->size() == response.knob_statuses()->size());
+    std::vector<Reading> readings;
+    for(flatbuffers::uoffset_t index = 0; index < response.responses()->size(); ++index)
+    {
+        const wire::Knob *knob = response.responses()->Get(index);
+        float watts = 0;
+        if(const auto *cpu = knob->knob_as_CPUPowerKnob())
+            watts = cpu->value();
+        else if(const auto *gpu = knob->knob_as_GPUBasePowerWatts())
+            watts = gpu->value();
+        readings.emplace_back(static_cast<wire::StatusCode>(response.knob_statuses()->Get(index)), knob->knob_type(), watts);
+    }
+    return readings;
+}
+
+
+// DEVICE_A has one CPU knob that can also be read; DEVICE_B has two GPU knobs that cannot.
 static std::shared_ptr<const nst::ActuationState> MakeState(Recorder &recorder)
 {
     std::map<DeviceURN, nst::DeviceKnobs> devices;
-    devices[DEVICE_A][KnobType::CPU_POWER] = nst::PowerKnobs{ { CPU_0 }, recorder.Callback(KnobType::CPU_POWER) };
+    devices[DEVICE_A][KnobType::CPU_POWER] = nst::PowerKnobs{ { CPU_0 }, recorder.Callback(KnobType::CPU_POWER), recorder.Query(KnobType::CPU_POWER) };
     devices[DEVICE_B][KnobType::GPU_POWER] = nst::PowerKnobs{
         { GPU_0, GPU_1 },
-        recorder.Callback(KnobType::GPU_POWER)
+        recorder.Callback(KnobType::GPU_POWER), {}
     };
     return nst::make_actuation_state(std::move(devices));
 }
@@ -244,6 +317,12 @@ static std::shared_ptr<const nst::ActuationState> MakeState(Recorder &recorder)
 static std::optional<Bytes> Handle(const nst::ActuationState &state, const Bytes &body, uint32_t iana_id = nst::IANA_NVIDIA_ID, uint32_t payload_type_id = nst::PAYLOAD_TYPE_ACTUATION_REQUEST_V1)
 {
     return nst::handle_actuation_payload(state, iana_id, payload_type_id, body.data(), body.size());
+}
+
+
+static std::optional<Bytes> HandleQuery(const nst::ActuationState &state, const Bytes &body, uint32_t payload_type_id = nst::PAYLOAD_TYPE_QUERY_REQUEST_V1)
+{
+    return nst::handle_query_payload(state, nst::IANA_NVIDIA_ID, payload_type_id, body.data(), body.size());
 }
 
 
@@ -285,8 +364,8 @@ TEST_CASE("Actuation - request routes knobs by device and locator", "[actuation]
     });
     const auto *response = ResponseOf(reply, storage);
     CHECK(response->request_id() == 42);
-    CHECK(response->status() == wire::ActuationStatusCode_Failed);
-    CHECK(StatusesOf(*response) == std::vector<wire::ActuationStatusCode>{ wire::ActuationStatusCode_InvalidValue, wire::ActuationStatusCode_Failed, wire::ActuationStatusCode_NetworkError });
+    CHECK(response->status() == wire::StatusCode_Failed);
+    CHECK(StatusesOf(*response) == std::vector<wire::StatusCode>{ wire::StatusCode_InvalidValue, wire::StatusCode_Failed, wire::StatusCode_NetworkError });
 }
 
 
@@ -318,9 +397,8 @@ TEST_CASE("Actuation - unsupported types and invalid knobs are rejected without 
 
     CHECK(recorder.Calls().empty());
     CHECK(StatusesOf(*ResponseOf(reply, storage))
-          == std::vector<wire::ActuationStatusCode>{ wire::ActuationStatusCode_Unsupported, wire::ActuationStatusCode_Unsupported, wire::ActuationStatusCode_Unsupported,
-              wire::ActuationStatusCode_Unsupported, wire::ActuationStatusCode_Unsupported, wire::ActuationStatusCode_InvalidKnob, wire::ActuationStatusCode_InvalidKnob,
-              wire::ActuationStatusCode_InvalidKnob, wire::ActuationStatusCode_InvalidKnob, wire::ActuationStatusCode_InvalidKnob });
+          == std::vector<wire::StatusCode>{ wire::StatusCode_Unsupported, wire::StatusCode_Unsupported, wire::StatusCode_Unsupported, wire::StatusCode_Unsupported, wire::StatusCode_Unsupported,
+              wire::StatusCode_InvalidKnob, wire::StatusCode_InvalidKnob, wire::StatusCode_InvalidKnob, wire::StatusCode_InvalidKnob, wire::StatusCode_InvalidKnob });
 }
 
 
@@ -361,6 +439,135 @@ TEST_CASE("Actuation - payloads that are not valid requests get no reply and do 
 }
 
 
+TEST_CASE("Query - reads registered knobs and echoes their locators in request order", "[actuation][query]")
+{
+    Recorder recorder;
+    recorder.Value(CPU_0, 95.5F);
+    const auto state = MakeState(recorder);
+    const DeviceURN unknown_device = nst::make_device_urn(IANA_ID, 1, 3);
+
+    Bytes storage;
+    const auto reply = HandleQuery(*state, QueryBody(77, {
+                                                             { wire::KnobType_CPUPower, DEVICE_A, CPU_0 },
+                                                             { wire::KnobType_GPUPower, DEVICE_B, GPU_0 }, // registered without a query callback
+                                                             { wire::KnobType_CPUPower, unknown_device, CPU_0 },
+                                                             { wire::KnobType_GPUPower, DEVICE_B, MakeLocator(0xA0, 2) },
+                                                             { wire::KnobType_GPUWPS, DEVICE_B, GPU_0 },
+                                                             { wire::KnobType_None, DEVICE_A, CPU_0 },
+                                                             { wire::KnobType_CPUPower, DEVICE_A, CPU_0 }
+    }));
+    REQUIRE(reply);
+    storage = *reply;
+    const auto *response = Verified<wire::QueryResponse>(storage);
+    CHECK(response->request_id() == 77);
+    CHECK(response->status() == wire::StatusCode_Failed);
+    CHECK(ReadingsOf(*response)
+          == std::vector<Reading>{
+              { wire::StatusCode_Ok,          wire::UKnob_CPUPowerKnob, 95.5F },
+              { wire::StatusCode_Unsupported, wire::UKnob_NONE,         0.0F  },
+              { wire::StatusCode_InvalidKnob, wire::UKnob_NONE,         0.0F  },
+              { wire::StatusCode_InvalidKnob, wire::UKnob_NONE,         0.0F  },
+              { wire::StatusCode_Unsupported, wire::UKnob_NONE,         0.0F  },
+              { wire::StatusCode_Unsupported, wire::UKnob_NONE,         0.0F  },
+              { wire::StatusCode_Ok,          wire::UKnob_CPUPowerKnob, 95.5F }
+    });
+    // The value carries the full locator it was read from
+    const wire::DeviceLocator &device = *response->responses()->Get(0)->knob_as_CPUPowerKnob()->device();
+    CHECK(URNOf(device.device_urn()) == DEVICE_A);
+    CHECK(DeviceOf(device) == CPU_0);
+    CHECK(recorder.Calls().empty());
+    CHECK(recorder.Queries()
+          == std::vector<Call>{
+              { KnobType::CPU_POWER, CPU_0, 0.0F },
+              { KnobType::CPU_POWER, CPU_0, 0.0F }
+    });
+
+    SECTION("a callback's failure is reported without a value")
+    {
+        recorder.Answer(CPU_0, ActuationStatus::FAILED);
+        const auto failed = HandleQuery(*state, QueryBody(78, {
+                                                                  { wire::KnobType_CPUPower, DEVICE_A, CPU_0 }
+        }));
+        REQUIRE(failed);
+        storage = *failed;
+        response = Verified<wire::QueryResponse>(storage);
+        CHECK(response->status() == wire::StatusCode_Failed);
+        CHECK(ReadingsOf(*response)
+              == std::vector<Reading>{
+                  { wire::StatusCode_Failed, wire::UKnob_NONE, 0.0F }
+        });
+    }
+    SECTION("an empty query succeeds with no values")
+    {
+        const auto empty = HandleQuery(*state, QueryBody(79, {}));
+        REQUIRE(empty);
+        storage = *empty;
+        response = Verified<wire::QueryResponse>(storage);
+        CHECK(response->status() == wire::StatusCode_Ok);
+        CHECK(ReadingsOf(*response).empty());
+    }
+}
+
+
+TEST_CASE("Query - oversized replies return a bounded failure", "[actuation][query]")
+{
+    const size_t count = GENERATE(2000, 14000);
+    Recorder recorder;
+    const auto state = MakeState(recorder);
+    flatbuffers::FlatBufferBuilder builder;
+    const wire::DeviceLocator device = WireDevice(DEVICE_A, CPU_0);
+    const std::vector<flatbuffers::Offset<wire::KnobDescriptor>> requests(count, wire::CreateKnobDescriptor(builder, wire::KnobType_CPUPower, &device));
+    builder.Finish(wire::CreateQueryRequestDirect(builder, 77, &requests));
+    REQUIRE(builder.GetSize() <= nst::ACTUATION_MAX_PAYLOAD_SIZE);
+    const auto reply = HandleQuery(*state, Bytes(builder.GetBufferPointer(), builder.GetBufferPointer() + builder.GetSize()));
+    REQUIRE(reply);
+    REQUIRE(reply->size() <= nst::ACTUATION_MAX_PAYLOAD_SIZE);
+    const auto *response = Verified<wire::QueryResponse>(*reply);
+    CHECK(response->request_id() == 77);
+    CHECK(response->status() == wire::StatusCode_Failed);
+    if(count == 2000)
+        CHECK(ReadingsOf(*response) == std::vector<Reading>(count, { wire::StatusCode_InternalError, wire::UKnob_NONE, 0.0F }));
+    else
+    {
+        CHECK(response->responses() == nullptr);
+        CHECK(response->knob_statuses() == nullptr);
+    }
+}
+
+
+TEST_CASE("Query - payloads that are not valid queries get no reply", "[actuation][query]")
+{
+    Recorder recorder;
+    const auto state = MakeState(recorder);
+    const Bytes valid = QueryBody(1, {
+                                         { wire::KnobType_CPUPower, DEVICE_A, CPU_0 }
+    });
+
+    uint32_t payload_type_id = nst::PAYLOAD_TYPE_QUERY_REQUEST_V1;
+    Bytes body;
+    SECTION("empty") {}
+    SECTION("truncated")
+    {
+        body.assign(valid.begin(), valid.begin() + 6);
+    }
+    SECTION("unverifiable")
+    {
+        body = valid;
+        body[0] = 0xff;
+    }
+    SECTION("the actuation request type")
+    {
+        body = valid;
+        payload_type_id = nst::PAYLOAD_TYPE_ACTUATION_REQUEST_V1;
+    }
+
+    CHECK_FALSE(HandleQuery(*state, body, payload_type_id).has_value());
+    CHECK(recorder.Queries().empty());
+    // Nor is a query mistaken for an actuation request
+    CHECK_FALSE(Handle(*state, valid, nst::IANA_NVIDIA_ID, nst::PAYLOAD_TYPE_QUERY_REQUEST_V1).has_value());
+}
+
+
 TEST_CASE("Actuation - configuration is validated", "[actuation]")
 {
     auto nst = nst::Nst::Create();
@@ -369,6 +576,9 @@ TEST_CASE("Actuation - configuration is validated", "[actuation]")
 
     REQUIRE_THROWS_WITH(device->SetPowerKnobs(KnobType::GPU_POWER, { GPU_0, GPU_1, GPU_0 }, callback), Catch::Matchers::ContainsSubstring("duplicate knob device"));
     REQUIRE_THROWS_WITH(device->SetPowerKnobs(KnobType::CPU_POWER, { CPU_0 }, nullptr), Catch::Matchers::ContainsSubstring("callback is required"));
+    REQUIRE_THROWS_WITH(device->SetPowerKnobs(KnobType::CPU_POWER, { CPU_0 }, nullptr, nullptr), Catch::Matchers::ContainsSubstring("callback is required"));
+    // A query callback alone registers a read-only knob
+    device->SetPowerKnobs(KnobType::CPU_POWER, { CPU_0 }, nullptr, [](const DeviceLocator &, float &) { return ActuationStatus::OK; });
     REQUIRE_THROWS_WITH(device->SetPowerKnobs(static_cast<KnobType>(9), { CPU_0 }, callback), Catch::Matchers::ContainsSubstring("unsupported knob type"));
     std::vector<DeviceLocator> too_many;
     for(uint32_t index = 0; index < 3000; ++index)
@@ -418,14 +628,20 @@ public:
         return Verified<wire::ActuationResponse>(storage);
     }
 
-    // Sends one ActuationRequest payload body.
-    void Send(const Bytes &request)
+    const wire::QueryResponse *QueryResponse(size_t index, Bytes &storage)
+    {
+        storage = Payload(index, nst::PAYLOAD_TYPE_QUERY_RESPONSE_V1);
+        return Verified<wire::QueryResponse>(storage);
+    }
+
+    // Sends one ActuationRequest, or another request, payload body.
+    void Send(const Bytes &request, uint32_t payload_type_id = nst::PAYLOAD_TYPE_ACTUATION_REQUEST_V1)
     {
         // libnst is the only peer of a controller
         REQUIRE(_peer.WaitConnected(1));
         nst::NetworkPeer peer;
         peer.connection = _peer.Connected(0);
-        REQUIRE(_transport.AddPayload(nst::IANA_NVIDIA_ID, nst::PAYLOAD_TYPE_ACTUATION_REQUEST_V1, request.data(), static_cast<uint16_t>(request.size())));
+        REQUIRE(_transport.AddPayload(nst::IANA_NVIDIA_ID, payload_type_id, request.data(), static_cast<uint16_t>(request.size())));
         REQUIRE(_transport.DispatchPayloads(&peer));
     }
 
@@ -501,8 +717,8 @@ TEST_CASE("Actuation - request round trip, re-announcement, device removal, and 
     }));
     const auto *response = controller->Response(1, storage);
     CHECK(response->request_id() == 11);
-    CHECK(response->status() == wire::ActuationStatusCode_Ok);
-    CHECK(StatusesOf(*response) == std::vector<wire::ActuationStatusCode>{ wire::ActuationStatusCode_Ok });
+    CHECK(response->status() == wire::StatusCode_Ok);
+    CHECK(StatusesOf(*response) == std::vector<wire::StatusCode>{ wire::StatusCode_Ok });
     CHECK(recorder.Calls()
           == std::vector<Call>{
               { KnobType::CPU_POWER, CPU_0, 120.0F }
@@ -519,7 +735,7 @@ TEST_CASE("Actuation - request round trip, re-announcement, device removal, and 
     controller->Send(RequestBody(12, {
                                          { wire::KnobType_GPUPower, DEVICE_B, GPU_0, 1.0F }
     }));
-    CHECK(StatusesOf(*controller->Response(4, storage)) == std::vector<wire::ActuationStatusCode>{ wire::ActuationStatusCode_InvalidKnob });
+    CHECK(StatusesOf(*controller->Response(4, storage)) == std::vector<wire::StatusCode>{ wire::StatusCode_InvalidKnob });
 
     controller.reset();
     controller = std::make_unique<Controller>(reservation.port);
@@ -530,6 +746,42 @@ TEST_CASE("Actuation - request round trip, re-announcement, device removal, and 
 
     nst->SetConfig(ConfigKey::ACTUATION_ENDPOINT_URL, std::string());
     CHECK(controller->Peer().WaitDisconnected(1));
+}
+
+
+TEST_CASE("Query - round trip over TCP alongside actuation with the same request id", "[actuation][query][tcp]")
+{
+    const auto reservation = nst::test::ReserveLoopbackPort();
+    Controller controller(reservation.port);
+    Recorder recorder;
+    auto nst = nst::Nst::Create();
+    nst->AddDevice(IANA_ID, 1, 1)->SetPowerKnobs(KnobType::CPU_POWER, { CPU_0 }, recorder.Callback(KnobType::CPU_POWER), recorder.Query(KnobType::CPU_POWER));
+    nst->AddDevice(IANA_ID, 1, 2)->SetPowerKnobs(KnobType::GPU_POWER, { GPU_0 }, recorder.Callback(KnobType::GPU_POWER));
+    nst->SetConfig(ConfigKey::ACTUATION_ENDPOINT_URL, ActuationURL(reservation.port));
+
+    Bytes storage;
+    REQUIRE(controller.Announcement(0, storage)->knobs()->size() == 2);
+    const size_t first = 1;
+
+    controller.Send(RequestBody(5, {
+                                       { wire::KnobType_CPUPower, DEVICE_A, CPU_0, 140.0F }
+    }));
+    CHECK(StatusesOf(*controller.Response(first, storage)) == std::vector<wire::StatusCode>{ wire::StatusCode_Ok });
+    recorder.Value(CPU_0, 140.0F);
+    controller.Send(QueryBody(5,
+                        {
+                            { wire::KnobType_CPUPower, DEVICE_A, CPU_0 },
+                            { wire::KnobType_GPUPower, DEVICE_B, GPU_0 }
+    }),
+        nst::PAYLOAD_TYPE_QUERY_REQUEST_V1);
+    const auto *response = controller.QueryResponse(first + 1, storage);
+    CHECK(response->request_id() == 5);
+    CHECK(ReadingsOf(*response)
+          == std::vector<Reading>{
+              { wire::StatusCode_Ok,          wire::UKnob_CPUPowerKnob, 140.0F },
+              { wire::StatusCode_Unsupported, wire::UKnob_NONE,         0.0F   }
+    });
+    CHECK(recorder.Queries().size() == 1);
 }
 
 
@@ -570,16 +822,16 @@ TEST_CASE("Actuation - endpoint closure answers before callback cleanup", "[actu
         gate.Release();
         const auto *response = controller.Response(1, storage);
         CHECK(response->request_id() == 101);
-        CHECK(response->status() == wire::ActuationStatusCode_Ok);
-        CHECK(StatusesOf(*response) == std::vector<wire::ActuationStatusCode>{ wire::ActuationStatusCode_Ok, wire::ActuationStatusCode_Ok, wire::ActuationStatusCode_Ok });
+        CHECK(response->status() == wire::StatusCode_Ok);
+        CHECK(StatusesOf(*response) == std::vector<wire::StatusCode>{ wire::StatusCode_Ok, wire::StatusCode_Ok, wire::StatusCode_Ok });
     }
     setter = std::async(std::launch::async, [&] { nst->SetConfig(ConfigKey::ACTUATION_ENDPOINT_URL, replace ? ActuationURL(replacement_reservation.port) : std::string()); });
     if(!completed)
     {
         const auto *response = controller.Response(1, storage);
         CHECK(response->request_id() == 101);
-        CHECK(response->status() == wire::ActuationStatusCode_Failed);
-        CHECK(StatusesOf(*response) == std::vector<wire::ActuationStatusCode>{ wire::ActuationStatusCode_Ok, wire::ActuationStatusCode_NetworkError, wire::ActuationStatusCode_NetworkError });
+        CHECK(response->status() == wire::StatusCode_Failed);
+        CHECK(StatusesOf(*response) == std::vector<wire::StatusCode>{ wire::StatusCode_Ok, wire::StatusCode_NetworkError, wire::StatusCode_NetworkError });
     }
     REQUIRE(controller.Peer().WaitDisconnected(1));
     if(!completed)
@@ -595,7 +847,7 @@ TEST_CASE("Actuation - endpoint closure answers before callback cleanup", "[actu
         replacement.Send(RequestBody(102, {
                                               { wire::KnobType_GPUPower, DEVICE_A, GPU_1, 100.0F }
         }));
-        CHECK(replacement.Response(1, storage)->status() == wire::ActuationStatusCode_Ok);
+        CHECK(replacement.Response(1, storage)->status() == wire::StatusCode_Ok);
     }
 }
 
@@ -629,7 +881,7 @@ TEST_CASE("Actuation - same endpoint and rejected replacement preserve an active
     gate.Release();
     const auto *response = controller.Response(2, storage);
     CHECK(response->request_id() == 103);
-    CHECK(response->status() == wire::ActuationStatusCode_Ok);
+    CHECK(response->status() == wire::StatusCode_Ok);
     nst->SetConfig(ConfigKey::ACTUATION_ENDPOINT_URL, std::string());
     REQUIRE(controller.Peer().WaitDisconnected(1));
     CHECK(controller.Peer().PayloadCount() == 3);
@@ -699,7 +951,7 @@ TEST_CASE("Actuation - C API registers knobs and reports callback status", "[act
                                        { wire::KnobType_GPUPower, DEVICE_B, GPU_1, 75.0F },
                                        { wire::KnobType_GPUPower, DEVICE_B, GPU_0, 50.0F }
     }));
-    CHECK(StatusesOf(*controller.Response(1, storage)) == std::vector<wire::ActuationStatusCode>{ wire::ActuationStatusCode_InvalidValue, wire::ActuationStatusCode_InvalidValue });
+    CHECK(StatusesOf(*controller.Response(1, storage)) == std::vector<wire::StatusCode>{ wire::StatusCode_InvalidValue, wire::StatusCode_InvalidValue });
 
     nst_destroy(nst);
     std::scoped_lock lock(data.mutex);
@@ -707,6 +959,69 @@ TEST_CASE("Actuation - C API registers knobs and reports callback status", "[act
           == std::vector<std::tuple<DeviceLocator, float>>{
               { GPU_1, 75.0F },
               { GPU_0, 50.0F }
+    });
+}
+
+
+static nst_actuation_status_t ReadCKnob(void *user_data, nst_device_locator_t const *device, float *watts)
+{
+    auto *data = static_cast<actuation_test::CCallbackData *>(user_data);
+    DeviceLocator copy{ {}, device->index };
+    memcpy(copy.uuid.data(), device->uuid, copy.uuid.size());
+    std::scoped_lock lock(data->mutex);
+    data->calls.emplace_back(copy, 0.0F);
+    *watts = 60.0F + static_cast<float>(device->index);
+    return NST_ACTUATION_OK;
+}
+
+
+TEST_CASE("Query - C API registers read-only knobs", "[actuation][query][tcp][c_api]")
+{
+    const auto reservation = nst::test::ReserveLoopbackPort();
+    Controller controller(reservation.port);
+    actuation_test::CCallbackData data;
+    nst_t *handle = nullptr;
+    REQUIRE(nst_create(&handle) == NST_STATUS_OK);
+    const std::unique_ptr<nst_t, decltype(&nst_destroy)> nst(handle, nst_destroy);
+    nst_device_t *device = nullptr;
+    REQUIRE(nst_add_device(nst.get(), IANA_ID, 1, 2, &device) == NST_STATUS_OK);
+    const nst_device_locator_t locators[] = {
+        { GPU_0.uuid.data(), GPU_0.index },
+        { GPU_1.uuid.data(), GPU_1.index }
+    };
+
+    CHECK(nst_device_set_power_knobs_with_query(device, NST_KNOB_GPU_POWER, locators, 2, nullptr, nullptr, &data) == NST_STATUS_INVALID_ARGUMENT);
+    CHECK(nst_device_set_power_knobs_with_query(nullptr, NST_KNOB_GPU_POWER, locators, 2, nullptr, ReadCKnob, &data) == NST_STATUS_INVALID_ARGUMENT);
+    CHECK(nst_device_set_power_knobs_with_query(device, static_cast<nst_knob_type_t>(7), locators, 2, nullptr, ReadCKnob, &data) == NST_STATUS_INVALID_ARGUMENT);
+    REQUIRE(nst_device_set_power_knobs_with_query(device, NST_KNOB_GPU_POWER, locators, 2, nullptr, ReadCKnob, &data) == NST_STATUS_OK);
+    REQUIRE(nst_config_set_actuation_endpoint_url(nst.get(), ActuationURL(reservation.port).c_str()) == NST_STATUS_OK);
+
+    Bytes storage;
+    CHECK(controller.Announcement(0, storage)->knobs()->size() == 2);
+    controller.Send(RequestBody(1, {
+                                       { wire::KnobType_GPUPower, DEVICE_B, GPU_0, 10.0F }
+    }));
+    CHECK(StatusesOf(*controller.Response(1, storage)) == std::vector<wire::StatusCode>{ wire::StatusCode_Unsupported });
+    controller.Send(QueryBody(2,
+                        {
+                            { wire::KnobType_GPUPower, DEVICE_B, GPU_1 },
+                            { wire::KnobType_GPUPower, DEVICE_B, GPU_0 }
+    }),
+        nst::PAYLOAD_TYPE_QUERY_REQUEST_V1);
+    const auto *response = controller.QueryResponse(2, storage);
+    CHECK(response->status() == wire::StatusCode_Ok);
+    CHECK(ReadingsOf(*response)
+          == std::vector<Reading>{
+              { wire::StatusCode_Ok, wire::UKnob_GPUBasePowerWatts, 61.0F },
+              { wire::StatusCode_Ok, wire::UKnob_GPUBasePowerWatts, 60.0F }
+    });
+
+    REQUIRE(nst_config_set_actuation_endpoint_url(nst.get(), "") == NST_STATUS_OK);
+    std::scoped_lock lock(data.mutex);
+    CHECK(data.calls
+          == std::vector<std::tuple<DeviceLocator, float>>{
+              { GPU_1, 0.0F },
+              { GPU_0, 0.0F }
     });
 }
 
@@ -744,7 +1059,7 @@ TEST_CASE("Actuation - disabling clears callbacks before re-enabling", "[actuati
                                              { wire::KnobType_GPUPower, DEVICE_B, GPU_0, 200.0F }
     });
     controller->Send(request);
-    CHECK(StatusesOf(*controller->Response(1, storage)) == std::vector<wire::ActuationStatusCode>{ wire::ActuationStatusCode_InvalidKnob, wire::ActuationStatusCode_InvalidKnob });
+    CHECK(StatusesOf(*controller->Response(1, storage)) == std::vector<wire::StatusCode>{ wire::StatusCode_InvalidKnob, wire::StatusCode_InvalidKnob });
     {
         // Keep the old data alive so a stale registration fails without dereferencing freed memory.
         std::scoped_lock lock(old_data.mutex);
@@ -757,7 +1072,7 @@ TEST_CASE("Actuation - disabling clears callbacks before re-enabling", "[actuati
               { wire::KnobType_GPUPower, DEVICE_B, GPU_0 }
     });
     controller->Send(request);
-    CHECK(StatusesOf(*controller->Response(3, storage)) == std::vector<wire::ActuationStatusCode>{ wire::ActuationStatusCode_InvalidKnob, wire::ActuationStatusCode_InvalidValue });
+    CHECK(StatusesOf(*controller->Response(3, storage)) == std::vector<wire::StatusCode>{ wire::StatusCode_InvalidKnob, wire::StatusCode_InvalidValue });
     {
         std::scoped_lock lock(new_data.mutex);
         CHECK(new_data.calls

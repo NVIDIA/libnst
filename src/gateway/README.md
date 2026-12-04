@@ -308,18 +308,28 @@ header. Pending or uncertain deliveries are never replayed. Stop promptly
 cancels pending sends instead of waiting for peer delivery, so reliability
 does not extend across connection failures or gateway shutdown.
 
-### Actuation forwarding
+### Actuation and query forwarding
 
 In stream mode the peer may send on the same stream. Its direction is framed
 like a TCP direction: a container header, then payload records, where a
 repeated header between records is skipped. The gateway
-accepts NVIDIA (`5703`) `ActuationRequest` (2002) payloads, ignores other
-types, and reconnects on malformed framing.
+accepts NVIDIA (`5703`) `ActuationRequest` (2002) and `QueryRequest` (2004)
+payloads, ignores other types, and reconnects on malformed framing.
+
+A query reads knobs instead of setting them. It follows the same rules as an
+actuation request below, with `QueryResponse` (2005) in place of
+`ActuationResponse` (2003). A `QueryResponse` carries one `knob_statuses` entry
+and one `responses` knob per query in request order; the knob holds the value
+read and its full locator, or is empty when its status is not `Ok`. If even
+the per-knob results without values exceed one payload, the response carries
+only the request ID and `Failed`. Actuation and query requests are tracked
+separately, so one of each may use the same `request_id` at once.
 
 Hosts whose libnst actuation URL points at a TCP input announce their knobs
 there. The gateway caches each connection's latest `ActuationAnnouncement`
 (2001), which replaces that host's previous set, and forwards announcements
-and `ActuationResponse` (2003) payloads upstream like any other payload. After
+and `ActuationResponse` (2003) and `QueryResponse` (2005) payloads upstream like
+any other payload. After
 each QUIC (re)connect it replays announcements for devices each host still owns,
 skipping hosts left with none.
 
@@ -329,16 +339,19 @@ request in place:
 
 - An all-zero `uuid` selects the knob of that type by `index` and fills in the
   `uuid`.
-- A nonzero `uuid` preserves an exact UUID/index match. Otherwise it fills the
-  `index` only when that UUID identifies one knob of the requested type.
+- A nonzero `uuid` preserves an exact UUID/index match. With `index`
+  4294967295 (`-1`, not set) it fills the `index` only when that UUID
+  identifies one knob of the requested type. Any other `index` is never
+  replaced.
 - A locator that matches nothing is forwarded unchanged; the host answers
   `InvalidKnob`, or `Unsupported` for a type the device does not register.
 
 When every knob names a device of one host, the request is forwarded as is and
 the host's response relayed. Otherwise the gateway sends each host a request
 with the same `request_id` and only that host's knobs, then answers with one
-response whose `knob_statuses` follow the original knob order. Its `status` is
-`Ok` only when every knob is. The gateway answers these knobs itself, without
+response whose `knob_statuses`, and for a query `responses`, follow the original
+knob order. Each part keeps the request's `knobs_version`. The `status` is `Ok`
+only when every knob is. The gateway answers these knobs itself, without
 forwarding them:
 
 - `InvalidKnob` for a knob without a device locator, such as
@@ -346,7 +359,9 @@ forwarding them:
   host announced.
 - `NetworkError` for a host's knobs when the send to it fails or it disconnects
   before answering, and `InternalError` when its response does not carry one
-  status per knob it was sent.
+  status, and for a query one knob, per knob it was sent. A merged query
+  response that would outgrow one payload reports its `Ok` knobs as
+  `InternalError` without values.
 
 A request is refused with `NetworkError` for every knob when its `request_id`
 is already in flight on any host, or when a host it needs has 1024 outstanding

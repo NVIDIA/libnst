@@ -309,15 +309,20 @@ that registers multiple devices must give them distinct device IDs.
 libnst converts the compact inputs into an
 [RFC 9562 UUIDv8](https://www.rfc-editor.org/rfc/rfc9562.html#section-5.8).
 The UUID layout reserves four version bits and two variant bits, leaving 122
-application-defined bits. libnst uses those bits as follows:
+application-defined bits. On the wire the `DeviceURN` struct holds three
+little-endian integers, and its 16 bytes taken as they are form the UUID.
+libnst packs the integers so the version and variant land where the UUID
+needs them:
 
-| UUIDv8 field | Contents |
-| --- | --- |
-| `custom_a` (48 bits) | `iana_id` (32 bits), then the upper 16 bits of `schema_id` |
-| version (4 bits) | `8`, inserted by libnst |
-| `custom_b` (12 bits) | the lower 12 bits of `schema_id` |
-| variant (2 bits) | `10`, inserted by libnst |
-| `custom_c` (62 bits) | `device_id` |
+| Wire field | Bits | Contents |
+| --- | --- | --- |
+| `iana_id` (bytes 0-3) | 31-0 | `iana_id` |
+| `schema_id` (bytes 4-7) | 31-24 | bits 27-20 of `schema_id` |
+| | 23-20 | UUID version `1000b`, inserted by libnst |
+| | 19-0 | bits 19-0 of `schema_id` |
+| `device_id` (bytes 8-15) | 63-8 | bits 61-6 of `device_id` |
+| | 7-6 | UUID variant `10b`, inserted by libnst |
+| | 5-0 | bits 5-0 of `device_id` |
 
 Always pass the compact 28-bit `schema_id` and 62-bit `device_id` to the API.
 Do not insert the UUID version or variant bits yourself. libnst validates the
@@ -550,9 +555,9 @@ without an error.
 
 ## Actuation control channel
 
-An application can let a controller change selected settings, called knobs,
-over a TCP connection that is separate from telemetry. Only CPU and GPU power
-limits in watts are supported.
+An application can let a controller change and read selected settings, called
+knobs, over a TCP connection that is separate from telemetry. Only CPU and GPU
+power limits in watts are supported.
 The wire format is the actuation FlatBuffers schema, generated into
 [`api/generated/v1/actuation_generated.h`](api/generated/v1/actuation_generated.h).
 
@@ -570,7 +575,21 @@ nst->SetConfig(nst::ConfigKey::ACTUATION_ENDPOINT_URL,
     std::string("tcp://controller:9100"));
 ```
 
-The C API offers the same through `nst_device_set_power_knobs()` and
+To let the controller read the knobs too, pass a query callback that reports
+the current value; a knob registered with only a query callback is read-only:
+
+```cpp
+gpus->SetPowerKnobs(nst::KnobType::GPU_POWER,
+    { nst::DeviceLocator{ gpu0_uuid, 0 } }, set_callback,
+    [](const nst::DeviceLocator &device, float &watts) {
+        return get_gpu_power_limit(device, watts)
+            ? nst::ActuationStatus::OK
+            : nst::ActuationStatus::FAILED;
+    });
+```
+
+The C API offers the same through `nst_device_set_power_knobs()`,
+`nst_device_set_power_knobs_with_query()`, and
 `nst_config_set_actuation_endpoint_url()`.
 
 - **Knobs.** Knobs belong to a `Device`. Each knob is registered with a
@@ -598,7 +617,18 @@ The C API offers the same through `nst_device_set_power_knobs()` and
   while connected sends a new announcement.
 - **Requests.** For each knob of an `ActuationRequest` (type `2002`) libnst
   finds the registered device, type and locator, and calls the callback for
-  that device and type with the locator and watts.
+  that device and type with the locator and watts. The `knobs_version` of an
+  `ActuationRequest` or `QueryRequest` is not yet validated.
+- **Queries.** For each `KnobDescriptor` of a `QueryRequest` (type `2004`) libnst
+  finds the knob the same way and calls its query callback, and answers with a
+  `QueryResponse` (type `2005`). Like an `ActuationResponse`, it carries the
+  `request_id`, a status per knob and the overall status, and also one knob per
+  query in request order: the value read with its full locator, or an empty
+  knob when the status is not `OK`. A knob without a query callback reports
+  `UNSUPPORTED`, as does one without a set callback in an `ActuationRequest`.
+  When a response exceeds one payload, successful readings are replaced by
+  `INTERNAL_ERROR` statuses and empty knobs. If the per-knob results still
+  exceed the limit, the response carries only the request ID and `FAILED`.
 - **Responses.** libnst answers each request payload with an
   `ActuationResponse` (type `2003`) that carries the request's `request_id`,
   a status per knob, and an overall status: `OK` when every knob is `OK`,

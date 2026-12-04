@@ -19,6 +19,7 @@
 #include <flatbuffers/flatbuffers.h>
 #include <fstream>
 #include <initializer_list>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -56,8 +57,13 @@ namespace protocol = nst::schema::v1;
 constexpr uint8_t FIRST_INPUT_MARKER = 0xa1;
 constexpr uint8_t SECOND_INPUT_MARKER = 0xa2;
 constexpr int32_t POWER_SENSOR_ID = 1;
-constexpr uint64_t FIRST_SENDER_DEVICE_ID = 0x8000000000000000ULL | 11223344;
-constexpr uint64_t SECOND_SENDER_DEVICE_ID = 0x8000000000000000ULL | 1;
+// Device ids as libnst packs them: bits 61..6 move up two bits around the UUIDv8 variant 10b at bits 7..6
+constexpr uint64_t packed_device_id(uint64_t device_id)
+{
+    return ((device_id >> 6U) << 8U) | 0x80U | (device_id & 0x3FU);
+}
+constexpr uint64_t FIRST_SENDER_DEVICE_ID = packed_device_id(11223344);
+constexpr uint64_t SECOND_SENDER_DEVICE_ID = packed_device_id(1);
 constexpr std::string_view SYSTEM_UUID_TEXT = "00112233-4455-6677-8899-aAbBcCdDeEfF";
 constexpr std::array<uint8_t, 16> SYSTEM_UUID{ 0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff };
 
@@ -171,7 +177,7 @@ void ObserveTimeseries(const protocol::Timeseries &timeseries, std::set<int32_t>
             if(const protocol::Reading *reading = readings->Get(index))
             {
                 sensor_ids.insert(reading->sensor_id());
-                if(reading->sensor_id() == POWER_SENSOR_ID && reading->instance() != nullptr)
+                if(reading->sensor_id() == POWER_SENSOR_ID && reading->instances() != nullptr)
                     device_ids.insert(timeseries.device_uuidv8()->device_id());
             }
         }
@@ -1789,8 +1795,8 @@ TEST_CASE("Gateway forwards QUIC actuation requests to TCP hosts and completes t
     CHECK(request->payload_type_id == nst::PAYLOAD_TYPE_ACTUATION_REQUEST_V1);
     CHECK(RequestedDevice(request->data).uuid().high() == 0xC0C0C0C0C0C0C0C0ULL);
     flatbuffers::FlatBufferBuilder builder;
-    const std::vector<uint8_t> statuses{ wire::ActuationStatusCode_Ok };
-    builder.Finish(wire::CreateActuationResponseDirect(builder, 7, wire::ActuationStatusCode_Ok, &statuses));
+    const std::vector<uint8_t> statuses{ wire::StatusCode_Ok };
+    builder.Finish(wire::CreateActuationResponseDirect(builder, 7, wire::StatusCode_Ok, &statuses));
     host_send(nst::PAYLOAD_TYPE_ACTUATION_RESPONSE_V1, std::vector<uint8_t>(builder.GetBufferPointer(), builder.GetBufferPointer() + builder.GetSize()));
     packets = receiver.WaitForPackets(2, 5s);
     REQUIRE(packets.size() == 2);
@@ -1805,9 +1811,9 @@ TEST_CASE("Gateway forwards QUIC actuation requests to TCP hosts and completes t
     CHECK(PayloadType(packets[2]) == nst::PAYLOAD_TYPE_ACTUATION_ANNOUNCEMENT_V1);
     CHECK(receiver.StreamCount() == 2);
 
-    // Uuid only: the gateway fixes the index
+    // Uuid only, index not set: the gateway fills in the index
     receiver.SendOnStream(nst::IANA_NVIDIA_ID, nst::PAYLOAD_TYPE_ACTUATION_REQUEST_V1,
-        ActuationRequestBody(8, wire::KnobType_GPUPower, wire::DeviceLocator(device_urn, wire::UUID(0xA0A0A0A0A0A0A0A0ULL, 0xA0A0A0A0A0A0A0A0ULL), 0)));
+        ActuationRequestBody(8, wire::KnobType_GPUPower, wire::DeviceLocator(device_urn, wire::UUID(0xA0A0A0A0A0A0A0A0ULL, 0xA0A0A0A0A0A0A0A0ULL), std::numeric_limits<uint32_t>::max())));
     request = host_peer.WaitPayload(1);
     REQUIRE(request);
     CHECK(RequestedDevice(request->data).index() == 3);
@@ -1901,7 +1907,7 @@ TEST_CASE("Gateway QUIC stream output exchanges payloads with a stream-mode tran
     const uint16_t port = listener.Bound().front().endpoint.port;
     const auto count = [&](size_t &requests)
     {
-        return [&](uint8_t *, uint16_t)
+        return [&](uint32_t, uint8_t *, uint16_t)
         {
             std::scoped_lock lock(mutex);
             ++requests;
@@ -1955,7 +1961,7 @@ TEST_CASE("QUIC test receiver sends each stream header only once across concurre
     std::mutex mutex;
     std::condition_variable condition;
     size_t received = 0;
-    const auto on_request = [&](uint8_t *, uint16_t)
+    const auto on_request = [&](uint32_t, uint8_t *, uint16_t)
     {
         std::scoped_lock lock(mutex);
         ++received;

@@ -445,10 +445,10 @@ TEST_CASE("SchemaDatabase - sensor manifest JSON", "[schema-db][json]")
 {
     const auto database = load(small_example());
 
-    // 5703 = 0x1647; schema 1 packs to 0x00008001; device ids carry the variant bit
+    // 5703 = 0x1647; each URN is its little-endian wire bytes, so schema 1 packs to 0x00800001 and device 0x1234 to 0x48B4
     const std::string node =
-        R"("00001647-0000-8001-8000-000000001234":{"schemaId":"1","instance":"N_0","sensors":[)" R"({"sensorId":0,"sensorTypeId":"2","periodMs":1000,"name":"total_power","path":""},)" R"({"sensorId":1000,"sensorTypeId":"1","periodMs":150,"name":"temp","path":"GPU_0"}]})";
-    const std::string gpu = R"("00001647-0000-8002-8000-000000000005":{"schemaId":"2","sensors":[)" R"({"sensorId":0,"sensorTypeId":"1","periodMs":150,"name":"temp","path":""}]})";
+        R"("47160000-0100-8000-b448-000000000000":{"schemaId":"1","instance":"N_0","sensors":[)" R"({"sensorId":0,"sensorTypeId":"2","periodMs":1000,"name":"total_power","path":""},)" R"({"sensorId":1000,"sensorTypeId":"1","periodMs":150,"name":"temp","path":"GPU_0"}]})";
+    const std::string gpu = R"("47160000-0200-8000-8500-000000000000":{"schemaId":"2","sensors":[)" R"({"sensorId":0,"sensorTypeId":"1","periodMs":150,"name":"temp","path":""}]})";
     const std::string prefix =
         R"({"Revision":"r1","SensorTypes":{)" R"("1":{"unit":"pldm.DegreesC","dataType":"float32","description":"Temp \"core\"\u000aC",)" R"("metadata":{"category":"temperature"}},)" R"("2":{"unit":"pldm.Watts","dataType":"uint16"}},)" R"("DeviceSchema":{"1":{"name":"Node","type":"Node","manufacturer":"NVIDIA","childDevices":{"GPU":"2"}},)" R"("2":{"name":"GPU"}},"Devices":{)";
 

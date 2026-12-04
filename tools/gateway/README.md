@@ -126,12 +126,12 @@ automatic fallback between modes.
 In stream mode the gateway also forwards actuation. libnst hosts point their
 actuation URL at a listening TCP input, or listen on it for a connecting TCP
 input, and announce their knobs once connected. The QUIC peer
-sends `ActuationRequest` payloads back on the stream. The gateway completes each
-knob's locator from the announcement, so a request may give either the `uuid`
-(any nonzero value) or the `index` (with an all-zero `uuid`). It then forwards
-the request to the announcing host, or splits it between several hosts, and
-answers with one response. See
-[Actuation forwarding](../../src/gateway/README.md#actuation-forwarding).
+sends `ActuationRequest` and `QueryRequest` payloads back on the stream. The
+gateway completes each knob's locator from the announcement, so a request may
+give either the `uuid` (any nonzero value) or the `index` (with an all-zero
+`uuid`). It then forwards the request to the announcing host, or splits it
+between several hosts, and answers with one response. See
+[Actuation and query forwarding](../../src/gateway/README.md#actuation-and-query-forwarding).
 
 Without `--system-uuid`, UDP and datagram outputs forward every received
 payload byte-for-byte in its own container, so a datagram with several

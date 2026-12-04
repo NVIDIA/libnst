@@ -7,22 +7,57 @@
 #include <exception>
 #include <fmt/format.h>
 #include <fmt/ranges.h>
+#include <map>
+#include <mutex>
 #include <string>
 #include <string_view>
 #include "nst_api.h"
 
-// Stands in for the platform call that applies a power limit.
-static nst::ActuationStatus apply_power_limit(std::string_view kind, const nst::DeviceLocator &device, float watts)
+// Stands in for the platform's power limits: every knob starts at a default and keeps the last limit set.
+class PowerLimits
 {
-    const std::string knob = fmt::format("{:02x}:{}", fmt::join(device.uuid, ""), device.index);
-    if(watts <= 0.0F)
+public:
+    PowerLimits(std::string_view kind, float initial_watts)
+        : _kind(kind)
+        , _initialWatts(initial_watts)
     {
-        fmt::print("rejected {} {} power limit of {:.1f} W\n", kind, knob, watts);
-        return nst::ActuationStatus::INVALID_VALUE;
     }
-    fmt::print("set {} {} power limit to {:.1f} W\n", kind, knob, watts);
-    return nst::ActuationStatus::OK;
-}
+
+    nst::ActuationStatus Apply(const nst::DeviceLocator &device, float watts)
+    {
+        if(watts <= 0.0F)
+        {
+            fmt::print("rejected {} {} power limit of {:.1f} W\n", _kind, name_of(device), watts);
+            return nst::ActuationStatus::INVALID_VALUE;
+        }
+        fmt::print("set {} {} power limit to {:.1f} W\n", _kind, name_of(device), watts);
+        std::scoped_lock lock(_mutex);
+        _watts[device] = watts;
+        return nst::ActuationStatus::OK;
+    }
+
+    nst::ActuationStatus Read(const nst::DeviceLocator &device, float &watts)
+    {
+        {
+            std::scoped_lock lock(_mutex);
+            const auto found = _watts.find(device);
+            watts = found == _watts.end() ? _initialWatts : found->second;
+        }
+        fmt::print("read {} {} power limit of {:.1f} W\n", _kind, name_of(device), watts);
+        return nst::ActuationStatus::OK;
+    }
+
+private:
+    static std::string name_of(const nst::DeviceLocator &device)
+    {
+        return fmt::format("{:02x}:{}", fmt::join(device.uuid, ""), device.index);
+    }
+
+    const std::string_view _kind;
+    const float _initialWatts;
+    std::mutex _mutex; ///< callbacks run on the actuation I/O thread
+    std::map<nst::DeviceLocator, float> _watts;
+};
 
 
 static nst::DeviceLocator make_locator(uint8_t fill, uint32_t index)
@@ -48,12 +83,20 @@ int main(int argc, char *argv[])
 
     try
     {
+        // Declared before nst, so they outlive the callbacks it runs
+        PowerLimits cpu_limits("CPU", 300.0F);
+        PowerLimits gpu_limits("GPU", 700.0F);
         auto nst = nst::Nst::Create();
         // PEN 32473 is reserved for examples
         nst::Device *cpu = nst->AddDevice(32473, 1, device_id);
         nst::Device *gpus = nst->AddDevice(32473, 2, device_id);
-        cpu->SetPowerKnobs(nst::KnobType::CPU_POWER, { make_locator(0xC0, 0) }, [](const auto &device, float watts) { return apply_power_limit("CPU", device, watts); });
-        gpus->SetPowerKnobs(nst::KnobType::GPU_POWER, { make_locator(0xA0, 0), make_locator(0xA0, 1) }, [](const auto &device, float watts) { return apply_power_limit("GPU", device, watts); });
+        // Each knob can be set and read back
+        cpu->SetPowerKnobs(
+            nst::KnobType::CPU_POWER, { make_locator(0xC0, 0) }, [&cpu_limits](const auto &device, float watts) { return cpu_limits.Apply(device, watts); },
+            [&cpu_limits](const auto &device, float &watts) { return cpu_limits.Read(device, watts); });
+        gpus->SetPowerKnobs(
+            nst::KnobType::GPU_POWER, { make_locator(0xA0, 0), make_locator(0xA0, 1) }, [&gpu_limits](const auto &device, float watts) { return gpu_limits.Apply(device, watts); },
+            [&gpu_limits](const auto &device, float &watts) { return gpu_limits.Read(device, watts); });
         nst->SetConfig(nst::ConfigKey::ACTUATION_ENDPOINT_URL, endpoint_url);
         fmt::print("announcing a CPU and a GPU device to {}; press Enter to stop\n", endpoint_url);
 

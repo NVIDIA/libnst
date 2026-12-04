@@ -674,7 +674,17 @@ extern "C"
         nst_power_knob_callback_t callback, // NOSONAR cpp:S5205: public C ABI requires a function pointer callback.
         void *user_data)
     {
-        if(!device || (count > 0 && (!locators || !callback)))
+        if(count > 0 && !callback)
+            return NST_STATUS_INVALID_ARGUMENT;
+        return nst_device_set_power_knobs_with_query(device, type, locators, count, callback, nullptr, user_data);
+    }
+
+    nst_status_t nst_device_set_power_knobs_with_query(nst_device_t *device, nst_knob_type_t type, nst_device_locator_t const *locators, size_t count,
+        nst_power_knob_callback_t callback,             // NOSONAR cpp:S5205: public C ABI requires a function pointer callback.
+        nst_power_knob_query_callback_t query_callback, // NOSONAR cpp:S5205: public C ABI requires a function pointer callback.
+        void *user_data)
+    {
+        if(!device || (count > 0 && (!locators || (!callback && !query_callback))))
             return NST_STATUS_INVALID_ARGUMENT;
         if(type != NST_KNOB_CPU_POWER && type != NST_KNOB_GPU_POWER)
             return NST_STATUS_INVALID_ARGUMENT;
@@ -682,7 +692,7 @@ extern "C"
             return NST_STATUS_INVALID_ARGUMENT;
 
         return translate_exceptions(
-            [device, type, locators, count, callback, user_data]
+            [device, type, locators, count, callback, query_callback, user_data]
             {
                 std::vector<nst::DeviceLocator> devices;
                 std::for_each(locators, locators + count,
@@ -700,7 +710,16 @@ extern "C"
                         return static_cast<nst::ActuationStatus>(callback(user_data, &c_locator, watts));
                     };
                 }
-                device->impl->SetPowerKnobs(static_cast<nst::KnobType>(type), std::move(devices), std::move(cpp_callback));
+                nst::PowerKnobQueryCallback cpp_query;
+                if(query_callback)
+                {
+                    cpp_query = [query_callback, user_data](const nst::DeviceLocator &locator, float &watts)
+                    {
+                        const nst_device_locator_t c_locator{ locator.uuid.data(), locator.index };
+                        return static_cast<nst::ActuationStatus>(query_callback(user_data, &c_locator, &watts));
+                    };
+                }
+                device->impl->SetPowerKnobs(static_cast<nst::KnobType>(type), std::move(devices), std::move(cpp_callback), std::move(cpp_query));
             });
     }
 

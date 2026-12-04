@@ -33,6 +33,7 @@ public:
     Snapshot *AcquireSnapshot() override;
     void ReleaseSnapshot(Snapshot *snapshot) override;
     void SetPowerKnobs(KnobType type, std::vector<DeviceLocator> devices, PowerKnobCallback callback) override;
+    void SetPowerKnobs(KnobType type, std::vector<DeviceLocator> devices, PowerKnobCallback callback, PowerKnobQueryCallback query) override;
 
 private:
     friend class ReadingP;

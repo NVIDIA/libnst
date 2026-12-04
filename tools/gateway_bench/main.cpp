@@ -434,12 +434,12 @@ void selftest()
                 std::vector<uint64_t> aligned((payload.payload_size + 7) / 8);
                 std::memcpy(aligned.data(), fixture.data.data() + sizeof(nst::ContainerHeader) + sizeof(payload), payload.payload_size);
                 const auto *timeseries = flatbuffers::GetRoot<nst::schema::v1::Timeseries>(aligned.data());
-                if(timeseries->device_uuidv8()->device_id() != (0x8000000000000000ULL | (static_cast<uint64_t>(source) + 1)) || timeseries->readings()->size() != sensors)
+                if(timeseries->device_uuidv8()->device_id() != source_device_id(source) || timeseries->readings()->size() != sensors)
                     throw FixtureVerificationError("incorrect sender identity or sensor count");
                 for(size_t sensor = 0; sensor < sensors; ++sensor)
                 {
                     const auto *reading = timeseries->readings()->Get(sensor);
-                    const double value = reading->instance_as_InstanceReadingsArrayFloat64()->items()->Get(0)->values()->Get(0);
+                    const double value = reading->instances_as_InstanceReadingsArrayFloat64()->items()->Get(0)->values()->Get(0);
                     if(reading->sensor_id() != static_cast<int32_t>(sensor) || value != static_cast<double>(metadata.sequence + sensor))
                         throw FixtureVerificationError("incorrect sensor value");
                 }

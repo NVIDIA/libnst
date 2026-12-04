@@ -619,7 +619,7 @@ TEST_CASE("Nst dispatches telemetry over QUIC", "[quic][e2e]")
     REQUIRE(timeseries->readings()->size() == 1);
     const auto *parsed_reading = timeseries->readings()->Get(0);
     REQUIRE(parsed_reading->sensor_id() == 1);
-    const auto *readings = parsed_reading->instance_as_InstanceReadingsArrayFloat32();
+    const auto *readings = parsed_reading->instances_as_InstanceReadingsArrayFloat32();
     REQUIRE(readings != nullptr);
     REQUIRE(readings->items() != nullptr);
     REQUIRE(readings->items()->size() == 1);
@@ -1150,6 +1150,16 @@ static std::vector<uint8_t> PowerRequest(uint64_t request_id, const nst::actuati
 }
 
 
+static std::vector<uint8_t> PowerQuery(uint64_t request_id, const nst::actuation::v1::DeviceLocator &device)
+{
+    namespace wire = nst::actuation::v1;
+    flatbuffers::FlatBufferBuilder builder;
+    const std::vector<flatbuffers::Offset<wire::KnobDescriptor>> queries{ wire::CreateKnobDescriptor(builder, wire::KnobType_CPUPower, &device) };
+    builder.Finish(wire::CreateQueryRequestDirect(builder, request_id, &queries));
+    return std::vector<uint8_t>(builder.GetBufferPointer(), builder.GetBufferPointer() + builder.GetSize());
+}
+
+
 static std::vector<uint64_t> ResponseIds(DatagramRecorder &recorder)
 {
     std::vector<uint64_t> ids;
@@ -1307,7 +1317,7 @@ TEST_CASE("Gateway QUIC output rejects a reply from a retired upstream session",
 }
 
 
-TEST_CASE("Gateway relays actuation with both connection roles reversed by URI", "[quic][gateway][stream][actuation]")
+TEST_CASE("Gateway relays actuation and query with both connection roles reversed by URI", "[quic][gateway][stream][actuation][query]")
 {
     namespace wire = nst::actuation::v1;
     const TestCertificates certificates = GenerateCertificates();
@@ -1322,12 +1332,19 @@ TEST_CASE("Gateway relays actuation with both connection roles reversed by URI",
     nst::DeviceLocator cpu{ {}, 0 };
     cpu.uuid.fill(0xC0);
     host->AddDevice(32473, 1, 1)
-        ->SetPowerKnobs(nst::KnobType::CPU_POWER, { cpu },
+        ->SetPowerKnobs(
+            nst::KnobType::CPU_POWER, { cpu },
             [&](const nst::DeviceLocator &, float watts)
             {
                 std::scoped_lock lock(mutex);
                 applied.push_back(watts);
                 condition.notify_all();
+                return nst::ActuationStatus::OK;
+            },
+            [&](const nst::DeviceLocator &, float &watts)
+            {
+                std::scoped_lock lock(mutex);
+                watts = applied.empty() ? 0.0F : applied.back();
                 return nst::ActuationStatus::OK;
             });
     host->SetConfig(nst::ConfigKey::ACTUATION_ENDPOINT_URL, "tcp://127.0.0.1:" + std::to_string(actuation.port) + "?listen");
@@ -1356,11 +1373,28 @@ TEST_CASE("Gateway relays actuation with both connection roles reversed by URI",
     const auto *statuses = flatbuffers::GetRoot<wire::ActuationResponse>(response.data.data())->knob_statuses();
     REQUIRE(statuses != nullptr);
     REQUIRE(statuses->size() == 1);
-    CHECK(statuses->Get(0) == wire::ActuationStatusCode_Ok);
+    CHECK(statuses->Get(0) == wire::StatusCode_Ok);
     {
         std::scoped_lock lock(mutex);
         CHECK(applied == std::vector<float>{ 100.0F });
     }
+
+    // Reading the knob back takes the same path, with the gateway completing the locator by index
+    const wire::DeviceLocator by_index(wire_urn, wire::UUID(), 0);
+    SendPayload(*controller, nst::IANA_NVIDIA_ID, nst::PAYLOAD_TYPE_QUERY_REQUEST_V1, PowerQuery(22, by_index));
+    REQUIRE(controller_side.WaitPayloadType(nst::PAYLOAD_TYPE_QUERY_RESPONSE_V1));
+    const ReceivedPayload query = controller_side.OfType(nst::PAYLOAD_TYPE_QUERY_RESPONSE_V1);
+    flatbuffers::Verifier verifier(query.data.data(), query.data.size());
+    REQUIRE(verifier.VerifyBuffer<wire::QueryResponse>(nullptr));
+    const auto *values = flatbuffers::GetRoot<wire::QueryResponse>(query.data.data());
+    CHECK(values->request_id() == 22);
+    CHECK(values->status() == wire::StatusCode_Ok);
+    REQUIRE(values->responses() != nullptr);
+    REQUIRE(values->responses()->size() == 1);
+    const auto *knob = values->responses()->Get(0)->knob_as_CPUPowerKnob();
+    REQUIRE(knob != nullptr);
+    CHECK(knob->value() == 100.0F);
+    CHECK(knob->device()->uuid().high() == 0xC0C0C0C0C0C0C0C0ULL);
 
     controller->Stop();
     controller->Join();
