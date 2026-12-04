@@ -1,7 +1,10 @@
 # libnst
 
 libnst is the NVIDIA Streaming Telemetry (NST) client library: the C and C++
-API that producers use to publish telemetry to the NST pipeline.
+API that producers use to publish telemetry to the NST pipeline. NST is an
+implementation (with extensions) of a work-in-progress (WIP) Open Compute
+Project (OCP) GPU streaming telemetry specification. OCP references and
+implementation may change based on a future OCP released specification.
 
 The FlatBuffers code generated from the NST schemas and the compiled sensor
 schema databases are committed to this repository, so the build needs neither
