@@ -19,8 +19,8 @@ namespace nst::gateway
 
 using OutputDebugCallback = std::function<void(const std::string &)>;
 using OutputFailureCallback = std::function<void(std::exception_ptr)>;
-/// An actuation request the peer sent on the QUIC stream; data is aligned, mutable, and valid during the call
-using OutputRequestCallback = std::function<void(uint8_t *data, uint16_t size)>;
+/// An actuation or query request the peer sent on the QUIC stream; data is aligned, mutable, and valid during the call
+using OutputRequestCallback = std::function<void(uint32_t payload_type_id, uint8_t *data, uint16_t size)>;
 /// Reports a new upstream generation and whether it has a ready peer.
 using OutputReadyCallback = std::function<void(uint64_t generation, bool ready)>;
 

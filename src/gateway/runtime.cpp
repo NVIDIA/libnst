@@ -104,7 +104,8 @@ void Runtime::CreateOutput()
             RecordFailure(std::move(failure));
             Stop();
         },
-        [this](uint8_t *data, uint16_t size) { _actuation.Forward(data, size); }, [this](uint64_t generation, bool ready) { OutputReady(generation, ready); });
+        [this](uint32_t payload_type_id, uint8_t *data, uint16_t size) { _actuation.Forward(payload_type_id, data, size); },
+        [this](uint64_t generation, bool ready) { OutputReady(generation, ready); });
 }
 
 // Producers send their manifest when they start streaming and then only periodically, so a peer that connects
@@ -195,9 +196,10 @@ void Runtime::ReceivePayload(Input &input, const NetworkPeer &peer, uint32_t ian
     {
         if(payload_type_id == PAYLOAD_TYPE_ACTUATION_ANNOUNCEMENT_V1)
             _actuation.Announce({ input.index, peer.connection }, *input.transport, peer, payload, size);
-        else if(payload_type_id == PAYLOAD_TYPE_ACTUATION_RESPONSE_V1 && _config.output.transport == OutputTransport::QUIC && _config.output.quic_mode == QuicMode::STREAM)
+        else if((payload_type_id == PAYLOAD_TYPE_ACTUATION_RESPONSE_V1 || payload_type_id == PAYLOAD_TYPE_QUERY_RESPONSE_V1) && _config.output.transport == OutputTransport::QUIC
+                && _config.output.quic_mode == QuicMode::STREAM)
         {
-            _actuation.Completed({ input.index, peer.connection }, payload, size);
+            _actuation.Completed({ input.index, peer.connection }, payload_type_id, payload, size);
             return;
         }
     }

@@ -253,7 +253,7 @@ struct DeviceLocator
 /**
  * @enum ActuationStatus
  * @brief Outcome of applying a knob, reported to the actuation controller
- * @details Values mirror the actuation FlatBuffer schema `ActuationStatusCode` enum exactly. libnst
+ * @details Values mirror the actuation FlatBuffer schema `StatusCode` enum exactly. libnst
  *          reports UNSUPPORTED and INVALID_KNOB for knobs that are not registered; callbacks may
  *          return any value.
  */
@@ -289,6 +289,17 @@ enum class ActuationStatus : uint8_t
  * @param watts Requested power limit in watts
  */
 using PowerKnobCallback = std::function<ActuationStatus(const DeviceLocator &device, float watts)>;
+
+/**
+ * @typedef PowerKnobQueryCallback
+ * @brief Reads the current power limit of one knob
+ * @details Runs on the actuation I/O thread under the same rules as PowerKnobCallback: keep it short,
+ *          do not throw, and do not call actuation configuration or destroy the Nst instance from it.
+ *          A value is reported only when the callback returns OK.
+ * @param device Registered locator of the knob's device
+ * @param watts Receives the current power limit in watts
+ */
+using PowerKnobQueryCallback = std::function<ActuationStatus(const DeviceLocator &device, float &watts)>;
 
 /**
  * @typedef ConfigValue
@@ -651,6 +662,21 @@ struct Device
      *         announcement that no longer fits in one frame
      */
     virtual void SetPowerKnobs(KnobType type, std::vector<DeviceLocator> devices, PowerKnobCallback callback) = 0;
+
+    /**
+     * @brief Register the power knobs of one type on this device that the actuation channel may change
+     *        and query
+     * @details Behaves like SetPowerKnobs(type, devices, callback) and also answers query requests. A
+     *          knob without a callback reports UNSUPPORTED for that kind of request, so passing only a
+     *          query callback registers read-only knobs.
+     * @param type Knob type
+     * @param devices Locators of the devices with a knob of this type; must be unique
+     * @param callback Called on the actuation I/O thread for each knob to set; may be empty
+     * @param query Called on the actuation I/O thread for each knob to read; may be empty
+     * @throws std::runtime_error for an unsupported type, duplicate devices, both callbacks missing, or
+     *         an announcement that no longer fits in one frame
+     */
+    virtual void SetPowerKnobs(KnobType type, std::vector<DeviceLocator> devices, PowerKnobCallback callback, PowerKnobQueryCallback query) = 0;
 };
 
 }

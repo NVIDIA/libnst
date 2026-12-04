@@ -417,8 +417,8 @@ _le_hex() {
 device_urn_hex() {
   local iana="$1" schema="$2" device="$3"
   _le_hex "${iana}" 4
-  _le_hex $((((schema >> 12) << 16) | 0x8000 | (schema & 0xfff))) 4
-  _le_hex $(((1 << 63) | device)) 8
+  _le_hex $((((schema >> 20) << 24) | 0x800000 | (schema & 0xfffff))) 4
+  _le_hex $((((device >> 6) << 8) | 0x80 | (device & 0x3f))) 8
   return 0
 }
 

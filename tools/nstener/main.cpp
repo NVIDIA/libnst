@@ -486,37 +486,37 @@ void print_window_array(const ArrayT *a, const char *type_label)
 void print_window_summary(const nst::protocol::Reading *r)
 {
     using namespace nst::protocol;
-    switch(r->window_type())
+    switch(r->windows_type())
     {
     case WindowReadings_NONE:
         std::cout << "    window: (none)\n";
         return;
     case WindowReadings_WindowReadingsArrayInt16:
-        print_window_array(r->window_as_WindowReadingsArrayInt16(), "int16");
+        print_window_array(r->windows_as_WindowReadingsArrayInt16(), "int16");
         return;
     case WindowReadings_WindowReadingsArrayUint16:
-        print_window_array(r->window_as_WindowReadingsArrayUint16(), "uint16");
+        print_window_array(r->windows_as_WindowReadingsArrayUint16(), "uint16");
         return;
     case WindowReadings_WindowReadingsArrayInt32:
-        print_window_array(r->window_as_WindowReadingsArrayInt32(), "int32");
+        print_window_array(r->windows_as_WindowReadingsArrayInt32(), "int32");
         return;
     case WindowReadings_WindowReadingsArrayUint32:
-        print_window_array(r->window_as_WindowReadingsArrayUint32(), "uint32");
+        print_window_array(r->windows_as_WindowReadingsArrayUint32(), "uint32");
         return;
     case WindowReadings_WindowReadingsArrayInt64:
-        print_window_array(r->window_as_WindowReadingsArrayInt64(), "int64");
+        print_window_array(r->windows_as_WindowReadingsArrayInt64(), "int64");
         return;
     case WindowReadings_WindowReadingsArrayUint64:
-        print_window_array(r->window_as_WindowReadingsArrayUint64(), "uint64");
+        print_window_array(r->windows_as_WindowReadingsArrayUint64(), "uint64");
         return;
     case WindowReadings_WindowReadingsArrayFloat32:
-        print_window_array(r->window_as_WindowReadingsArrayFloat32(), "float32");
+        print_window_array(r->windows_as_WindowReadingsArrayFloat32(), "float32");
         return;
     case WindowReadings_WindowReadingsArrayFloat64:
-        print_window_array(r->window_as_WindowReadingsArrayFloat64(), "float64");
+        print_window_array(r->windows_as_WindowReadingsArrayFloat64(), "float64");
         return;
     case WindowReadings_WindowReadingsArrayByte:
-        print_window_array(r->window_as_WindowReadingsArrayByte(), "byte");
+        print_window_array(r->windows_as_WindowReadingsArrayByte(), "byte");
         return;
     }
 }
@@ -539,30 +539,30 @@ size_t count_instance_values(const T *a)
 size_t count_instance_values(const nst::protocol::Reading *r)
 {
     using namespace nst::protocol;
-    switch(r->instance_type())
+    switch(r->instances_type())
     {
     case InstanceReadings_NONE:
         return 0;
     case InstanceReadings_InstanceReadingsArrayInt16:
-        return count_instance_values(r->instance_as_InstanceReadingsArrayInt16());
+        return count_instance_values(r->instances_as_InstanceReadingsArrayInt16());
     case InstanceReadings_InstanceReadingsArrayUint16:
-        return count_instance_values(r->instance_as_InstanceReadingsArrayUint16());
+        return count_instance_values(r->instances_as_InstanceReadingsArrayUint16());
     case InstanceReadings_InstanceReadingsArrayInt32:
-        return count_instance_values(r->instance_as_InstanceReadingsArrayInt32());
+        return count_instance_values(r->instances_as_InstanceReadingsArrayInt32());
     case InstanceReadings_InstanceReadingsArrayUint32:
-        return count_instance_values(r->instance_as_InstanceReadingsArrayUint32());
+        return count_instance_values(r->instances_as_InstanceReadingsArrayUint32());
     case InstanceReadings_InstanceReadingsArrayInt64:
-        return count_instance_values(r->instance_as_InstanceReadingsArrayInt64());
+        return count_instance_values(r->instances_as_InstanceReadingsArrayInt64());
     case InstanceReadings_InstanceReadingsArrayUint64:
-        return count_instance_values(r->instance_as_InstanceReadingsArrayUint64());
+        return count_instance_values(r->instances_as_InstanceReadingsArrayUint64());
     case InstanceReadings_InstanceReadingsArrayFloat32:
-        return count_instance_values(r->instance_as_InstanceReadingsArrayFloat32());
+        return count_instance_values(r->instances_as_InstanceReadingsArrayFloat32());
     case InstanceReadings_InstanceReadingsArrayFloat64:
-        return count_instance_values(r->instance_as_InstanceReadingsArrayFloat64());
+        return count_instance_values(r->instances_as_InstanceReadingsArrayFloat64());
     case InstanceReadings_InstanceReadingsArrayByte:
-        return count_instance_values(r->instance_as_InstanceReadingsArrayByte());
+        return count_instance_values(r->instances_as_InstanceReadingsArrayByte());
     case InstanceReadings_InstanceReadingsArrayBool:
-        return count_instance_values(r->instance_as_InstanceReadingsArrayBool());
+        return count_instance_values(r->instances_as_InstanceReadingsArrayBool());
     }
     return 0;
 }
@@ -594,45 +594,45 @@ void print_instance_array_summary(const ArrayT *a, const char *value_type_label)
 void print_instance_summary(const nst::protocol::Reading *r)
 {
     using namespace nst::protocol;
-    const char *type_name = EnumNameInstanceReadings(r->instance_type());
+    const char *type_name = EnumNameInstanceReadings(r->instances_type());
     if(!type_name || !type_name[0])
         type_name = "(unknown)";
-    std::cout << fmt::format("    instance_type: {} ({})\n", static_cast<int>(r->instance_type()), type_name);
+    std::cout << fmt::format("    instance_type: {} ({})\n", static_cast<int>(r->instances_type()), type_name);
     std::cout << fmt::format("    instance_value_count: {}\n", count_instance_values(r));
 
-    switch(r->instance_type())
+    switch(r->instances_type())
     {
     case InstanceReadings_NONE:
         break;
     case InstanceReadings_InstanceReadingsArrayInt16:
-        print_instance_array_summary(r->instance_as_InstanceReadingsArrayInt16(), "int16");
+        print_instance_array_summary(r->instances_as_InstanceReadingsArrayInt16(), "int16");
         break;
     case InstanceReadings_InstanceReadingsArrayUint16:
-        print_instance_array_summary(r->instance_as_InstanceReadingsArrayUint16(), "uint16");
+        print_instance_array_summary(r->instances_as_InstanceReadingsArrayUint16(), "uint16");
         break;
     case InstanceReadings_InstanceReadingsArrayInt32:
-        print_instance_array_summary(r->instance_as_InstanceReadingsArrayInt32(), "int32");
+        print_instance_array_summary(r->instances_as_InstanceReadingsArrayInt32(), "int32");
         break;
     case InstanceReadings_InstanceReadingsArrayUint32:
-        print_instance_array_summary(r->instance_as_InstanceReadingsArrayUint32(), "uint32");
+        print_instance_array_summary(r->instances_as_InstanceReadingsArrayUint32(), "uint32");
         break;
     case InstanceReadings_InstanceReadingsArrayInt64:
-        print_instance_array_summary(r->instance_as_InstanceReadingsArrayInt64(), "int64");
+        print_instance_array_summary(r->instances_as_InstanceReadingsArrayInt64(), "int64");
         break;
     case InstanceReadings_InstanceReadingsArrayUint64:
-        print_instance_array_summary(r->instance_as_InstanceReadingsArrayUint64(), "uint64");
+        print_instance_array_summary(r->instances_as_InstanceReadingsArrayUint64(), "uint64");
         break;
     case InstanceReadings_InstanceReadingsArrayFloat32:
-        print_instance_array_summary(r->instance_as_InstanceReadingsArrayFloat32(), "float32");
+        print_instance_array_summary(r->instances_as_InstanceReadingsArrayFloat32(), "float32");
         break;
     case InstanceReadings_InstanceReadingsArrayFloat64:
-        print_instance_array_summary(r->instance_as_InstanceReadingsArrayFloat64(), "float64");
+        print_instance_array_summary(r->instances_as_InstanceReadingsArrayFloat64(), "float64");
         break;
     case InstanceReadings_InstanceReadingsArrayByte:
-        print_instance_array_summary(r->instance_as_InstanceReadingsArrayByte(), "byte");
+        print_instance_array_summary(r->instances_as_InstanceReadingsArrayByte(), "byte");
         break;
     case InstanceReadings_InstanceReadingsArrayBool:
-        print_instance_array_summary(r->instance_as_InstanceReadingsArrayBool(), "bool");
+        print_instance_array_summary(r->instances_as_InstanceReadingsArrayBool(), "bool");
         break;
     }
 }
@@ -647,7 +647,7 @@ bool timeseries_first_float64(const protocol::Timeseries *ts, double *out_val)
     const auto *r = readings->Get(0);
     if(!r)
         return false;
-    const auto *a64 = r->instance_as_InstanceReadingsArrayFloat64();
+    const auto *a64 = r->instances_as_InstanceReadingsArrayFloat64();
     if(!a64 || !a64->items() || a64->items()->size() == 0)
         return false;
     const auto *ir = a64->items()->Get(0);
@@ -700,28 +700,28 @@ static uint64_t count_window_readings(const ArrayT *array)
 static uint64_t count_window_readings(const protocol::Reading *reading)
 {
     using namespace protocol;
-    switch(reading->window_type())
+    switch(reading->windows_type())
     {
     case WindowReadings_NONE:
         return 0;
     case WindowReadings_WindowReadingsArrayInt16:
-        return count_window_readings(reading->window_as_WindowReadingsArrayInt16());
+        return count_window_readings(reading->windows_as_WindowReadingsArrayInt16());
     case WindowReadings_WindowReadingsArrayUint16:
-        return count_window_readings(reading->window_as_WindowReadingsArrayUint16());
+        return count_window_readings(reading->windows_as_WindowReadingsArrayUint16());
     case WindowReadings_WindowReadingsArrayInt32:
-        return count_window_readings(reading->window_as_WindowReadingsArrayInt32());
+        return count_window_readings(reading->windows_as_WindowReadingsArrayInt32());
     case WindowReadings_WindowReadingsArrayUint32:
-        return count_window_readings(reading->window_as_WindowReadingsArrayUint32());
+        return count_window_readings(reading->windows_as_WindowReadingsArrayUint32());
     case WindowReadings_WindowReadingsArrayInt64:
-        return count_window_readings(reading->window_as_WindowReadingsArrayInt64());
+        return count_window_readings(reading->windows_as_WindowReadingsArrayInt64());
     case WindowReadings_WindowReadingsArrayUint64:
-        return count_window_readings(reading->window_as_WindowReadingsArrayUint64());
+        return count_window_readings(reading->windows_as_WindowReadingsArrayUint64());
     case WindowReadings_WindowReadingsArrayFloat32:
-        return count_window_readings(reading->window_as_WindowReadingsArrayFloat32());
+        return count_window_readings(reading->windows_as_WindowReadingsArrayFloat32());
     case WindowReadings_WindowReadingsArrayFloat64:
-        return count_window_readings(reading->window_as_WindowReadingsArrayFloat64());
+        return count_window_readings(reading->windows_as_WindowReadingsArrayFloat64());
     case WindowReadings_WindowReadingsArrayByte:
-        return count_window_readings(reading->window_as_WindowReadingsArrayByte());
+        return count_window_readings(reading->windows_as_WindowReadingsArrayByte());
     }
     return 0;
 }
@@ -744,7 +744,7 @@ void count_timeseries_types(const protocol::Timeseries *ts, counters &c)
             if(!r)
                 continue;
             windowCount += count_window_readings(r);
-            if(r->instance())
+            if(r->instances())
                 saw_instance = true;
         }
         // Add individual window records while retaining per-timeseries instance totals.

@@ -4901,10 +4901,10 @@ struct Reading FLATBUFFERS_FINAL_CLASS : private ::flatbuffers::Table {
   typedef ReadingBuilder Builder;
   enum FlatBuffersVTableOffset FLATBUFFERS_VTABLE_UNDERLYING_TYPE {
     VT_SENSOR_ID = 4,
-    VT_WINDOW_TYPE = 6,
-    VT_WINDOW = 8,
-    VT_INSTANCE_TYPE = 10,
-    VT_INSTANCE = 12
+    VT_WINDOWS_TYPE = 6,
+    VT_WINDOWS = 8,
+    VT_INSTANCES_TYPE = 10,
+    VT_INSTANCES = 12
   };
   int32_t sensor_id() const {
     return GetField<int32_t>(VT_SENSOR_ID, -1);
@@ -4912,171 +4912,171 @@ struct Reading FLATBUFFERS_FINAL_CLASS : private ::flatbuffers::Table {
   bool mutate_sensor_id(int32_t _sensor_id = -1) {
     return SetField<int32_t>(VT_SENSOR_ID, _sensor_id, -1);
   }
-  nst::schema::v1::WindowReadings window_type() const {
-    return static_cast<nst::schema::v1::WindowReadings>(GetField<uint8_t>(VT_WINDOW_TYPE, 0));
+  nst::schema::v1::WindowReadings windows_type() const {
+    return static_cast<nst::schema::v1::WindowReadings>(GetField<uint8_t>(VT_WINDOWS_TYPE, 0));
   }
-  const void *window() const {
-    return GetPointer<const void *>(VT_WINDOW);
+  const void *windows() const {
+    return GetPointer<const void *>(VT_WINDOWS);
   }
-  template<typename T> const T *window_as() const;
-  const nst::schema::v1::WindowReadingsArrayInt16 *window_as_WindowReadingsArrayInt16() const {
-    return window_type() == nst::schema::v1::WindowReadings_WindowReadingsArrayInt16 ? static_cast<const nst::schema::v1::WindowReadingsArrayInt16 *>(window()) : nullptr;
+  template<typename T> const T *windows_as() const;
+  const nst::schema::v1::WindowReadingsArrayInt16 *windows_as_WindowReadingsArrayInt16() const {
+    return windows_type() == nst::schema::v1::WindowReadings_WindowReadingsArrayInt16 ? static_cast<const nst::schema::v1::WindowReadingsArrayInt16 *>(windows()) : nullptr;
   }
-  const nst::schema::v1::WindowReadingsArrayUint16 *window_as_WindowReadingsArrayUint16() const {
-    return window_type() == nst::schema::v1::WindowReadings_WindowReadingsArrayUint16 ? static_cast<const nst::schema::v1::WindowReadingsArrayUint16 *>(window()) : nullptr;
+  const nst::schema::v1::WindowReadingsArrayUint16 *windows_as_WindowReadingsArrayUint16() const {
+    return windows_type() == nst::schema::v1::WindowReadings_WindowReadingsArrayUint16 ? static_cast<const nst::schema::v1::WindowReadingsArrayUint16 *>(windows()) : nullptr;
   }
-  const nst::schema::v1::WindowReadingsArrayInt32 *window_as_WindowReadingsArrayInt32() const {
-    return window_type() == nst::schema::v1::WindowReadings_WindowReadingsArrayInt32 ? static_cast<const nst::schema::v1::WindowReadingsArrayInt32 *>(window()) : nullptr;
+  const nst::schema::v1::WindowReadingsArrayInt32 *windows_as_WindowReadingsArrayInt32() const {
+    return windows_type() == nst::schema::v1::WindowReadings_WindowReadingsArrayInt32 ? static_cast<const nst::schema::v1::WindowReadingsArrayInt32 *>(windows()) : nullptr;
   }
-  const nst::schema::v1::WindowReadingsArrayUint32 *window_as_WindowReadingsArrayUint32() const {
-    return window_type() == nst::schema::v1::WindowReadings_WindowReadingsArrayUint32 ? static_cast<const nst::schema::v1::WindowReadingsArrayUint32 *>(window()) : nullptr;
+  const nst::schema::v1::WindowReadingsArrayUint32 *windows_as_WindowReadingsArrayUint32() const {
+    return windows_type() == nst::schema::v1::WindowReadings_WindowReadingsArrayUint32 ? static_cast<const nst::schema::v1::WindowReadingsArrayUint32 *>(windows()) : nullptr;
   }
-  const nst::schema::v1::WindowReadingsArrayInt64 *window_as_WindowReadingsArrayInt64() const {
-    return window_type() == nst::schema::v1::WindowReadings_WindowReadingsArrayInt64 ? static_cast<const nst::schema::v1::WindowReadingsArrayInt64 *>(window()) : nullptr;
+  const nst::schema::v1::WindowReadingsArrayInt64 *windows_as_WindowReadingsArrayInt64() const {
+    return windows_type() == nst::schema::v1::WindowReadings_WindowReadingsArrayInt64 ? static_cast<const nst::schema::v1::WindowReadingsArrayInt64 *>(windows()) : nullptr;
   }
-  const nst::schema::v1::WindowReadingsArrayUint64 *window_as_WindowReadingsArrayUint64() const {
-    return window_type() == nst::schema::v1::WindowReadings_WindowReadingsArrayUint64 ? static_cast<const nst::schema::v1::WindowReadingsArrayUint64 *>(window()) : nullptr;
+  const nst::schema::v1::WindowReadingsArrayUint64 *windows_as_WindowReadingsArrayUint64() const {
+    return windows_type() == nst::schema::v1::WindowReadings_WindowReadingsArrayUint64 ? static_cast<const nst::schema::v1::WindowReadingsArrayUint64 *>(windows()) : nullptr;
   }
-  const nst::schema::v1::WindowReadingsArrayFloat32 *window_as_WindowReadingsArrayFloat32() const {
-    return window_type() == nst::schema::v1::WindowReadings_WindowReadingsArrayFloat32 ? static_cast<const nst::schema::v1::WindowReadingsArrayFloat32 *>(window()) : nullptr;
+  const nst::schema::v1::WindowReadingsArrayFloat32 *windows_as_WindowReadingsArrayFloat32() const {
+    return windows_type() == nst::schema::v1::WindowReadings_WindowReadingsArrayFloat32 ? static_cast<const nst::schema::v1::WindowReadingsArrayFloat32 *>(windows()) : nullptr;
   }
-  const nst::schema::v1::WindowReadingsArrayFloat64 *window_as_WindowReadingsArrayFloat64() const {
-    return window_type() == nst::schema::v1::WindowReadings_WindowReadingsArrayFloat64 ? static_cast<const nst::schema::v1::WindowReadingsArrayFloat64 *>(window()) : nullptr;
+  const nst::schema::v1::WindowReadingsArrayFloat64 *windows_as_WindowReadingsArrayFloat64() const {
+    return windows_type() == nst::schema::v1::WindowReadings_WindowReadingsArrayFloat64 ? static_cast<const nst::schema::v1::WindowReadingsArrayFloat64 *>(windows()) : nullptr;
   }
-  const nst::schema::v1::WindowReadingsArrayByte *window_as_WindowReadingsArrayByte() const {
-    return window_type() == nst::schema::v1::WindowReadings_WindowReadingsArrayByte ? static_cast<const nst::schema::v1::WindowReadingsArrayByte *>(window()) : nullptr;
+  const nst::schema::v1::WindowReadingsArrayByte *windows_as_WindowReadingsArrayByte() const {
+    return windows_type() == nst::schema::v1::WindowReadings_WindowReadingsArrayByte ? static_cast<const nst::schema::v1::WindowReadingsArrayByte *>(windows()) : nullptr;
   }
-  void *mutable_window() {
-    return GetPointer<void *>(VT_WINDOW);
+  void *mutable_windows() {
+    return GetPointer<void *>(VT_WINDOWS);
   }
-  nst::schema::v1::InstanceReadings instance_type() const {
-    return static_cast<nst::schema::v1::InstanceReadings>(GetField<uint8_t>(VT_INSTANCE_TYPE, 0));
+  nst::schema::v1::InstanceReadings instances_type() const {
+    return static_cast<nst::schema::v1::InstanceReadings>(GetField<uint8_t>(VT_INSTANCES_TYPE, 0));
   }
-  const void *instance() const {
-    return GetPointer<const void *>(VT_INSTANCE);
+  const void *instances() const {
+    return GetPointer<const void *>(VT_INSTANCES);
   }
-  template<typename T> const T *instance_as() const;
-  const nst::schema::v1::InstanceReadingsArrayInt16 *instance_as_InstanceReadingsArrayInt16() const {
-    return instance_type() == nst::schema::v1::InstanceReadings_InstanceReadingsArrayInt16 ? static_cast<const nst::schema::v1::InstanceReadingsArrayInt16 *>(instance()) : nullptr;
+  template<typename T> const T *instances_as() const;
+  const nst::schema::v1::InstanceReadingsArrayInt16 *instances_as_InstanceReadingsArrayInt16() const {
+    return instances_type() == nst::schema::v1::InstanceReadings_InstanceReadingsArrayInt16 ? static_cast<const nst::schema::v1::InstanceReadingsArrayInt16 *>(instances()) : nullptr;
   }
-  const nst::schema::v1::InstanceReadingsArrayUint16 *instance_as_InstanceReadingsArrayUint16() const {
-    return instance_type() == nst::schema::v1::InstanceReadings_InstanceReadingsArrayUint16 ? static_cast<const nst::schema::v1::InstanceReadingsArrayUint16 *>(instance()) : nullptr;
+  const nst::schema::v1::InstanceReadingsArrayUint16 *instances_as_InstanceReadingsArrayUint16() const {
+    return instances_type() == nst::schema::v1::InstanceReadings_InstanceReadingsArrayUint16 ? static_cast<const nst::schema::v1::InstanceReadingsArrayUint16 *>(instances()) : nullptr;
   }
-  const nst::schema::v1::InstanceReadingsArrayInt32 *instance_as_InstanceReadingsArrayInt32() const {
-    return instance_type() == nst::schema::v1::InstanceReadings_InstanceReadingsArrayInt32 ? static_cast<const nst::schema::v1::InstanceReadingsArrayInt32 *>(instance()) : nullptr;
+  const nst::schema::v1::InstanceReadingsArrayInt32 *instances_as_InstanceReadingsArrayInt32() const {
+    return instances_type() == nst::schema::v1::InstanceReadings_InstanceReadingsArrayInt32 ? static_cast<const nst::schema::v1::InstanceReadingsArrayInt32 *>(instances()) : nullptr;
   }
-  const nst::schema::v1::InstanceReadingsArrayUint32 *instance_as_InstanceReadingsArrayUint32() const {
-    return instance_type() == nst::schema::v1::InstanceReadings_InstanceReadingsArrayUint32 ? static_cast<const nst::schema::v1::InstanceReadingsArrayUint32 *>(instance()) : nullptr;
+  const nst::schema::v1::InstanceReadingsArrayUint32 *instances_as_InstanceReadingsArrayUint32() const {
+    return instances_type() == nst::schema::v1::InstanceReadings_InstanceReadingsArrayUint32 ? static_cast<const nst::schema::v1::InstanceReadingsArrayUint32 *>(instances()) : nullptr;
   }
-  const nst::schema::v1::InstanceReadingsArrayInt64 *instance_as_InstanceReadingsArrayInt64() const {
-    return instance_type() == nst::schema::v1::InstanceReadings_InstanceReadingsArrayInt64 ? static_cast<const nst::schema::v1::InstanceReadingsArrayInt64 *>(instance()) : nullptr;
+  const nst::schema::v1::InstanceReadingsArrayInt64 *instances_as_InstanceReadingsArrayInt64() const {
+    return instances_type() == nst::schema::v1::InstanceReadings_InstanceReadingsArrayInt64 ? static_cast<const nst::schema::v1::InstanceReadingsArrayInt64 *>(instances()) : nullptr;
   }
-  const nst::schema::v1::InstanceReadingsArrayUint64 *instance_as_InstanceReadingsArrayUint64() const {
-    return instance_type() == nst::schema::v1::InstanceReadings_InstanceReadingsArrayUint64 ? static_cast<const nst::schema::v1::InstanceReadingsArrayUint64 *>(instance()) : nullptr;
+  const nst::schema::v1::InstanceReadingsArrayUint64 *instances_as_InstanceReadingsArrayUint64() const {
+    return instances_type() == nst::schema::v1::InstanceReadings_InstanceReadingsArrayUint64 ? static_cast<const nst::schema::v1::InstanceReadingsArrayUint64 *>(instances()) : nullptr;
   }
-  const nst::schema::v1::InstanceReadingsArrayFloat32 *instance_as_InstanceReadingsArrayFloat32() const {
-    return instance_type() == nst::schema::v1::InstanceReadings_InstanceReadingsArrayFloat32 ? static_cast<const nst::schema::v1::InstanceReadingsArrayFloat32 *>(instance()) : nullptr;
+  const nst::schema::v1::InstanceReadingsArrayFloat32 *instances_as_InstanceReadingsArrayFloat32() const {
+    return instances_type() == nst::schema::v1::InstanceReadings_InstanceReadingsArrayFloat32 ? static_cast<const nst::schema::v1::InstanceReadingsArrayFloat32 *>(instances()) : nullptr;
   }
-  const nst::schema::v1::InstanceReadingsArrayFloat64 *instance_as_InstanceReadingsArrayFloat64() const {
-    return instance_type() == nst::schema::v1::InstanceReadings_InstanceReadingsArrayFloat64 ? static_cast<const nst::schema::v1::InstanceReadingsArrayFloat64 *>(instance()) : nullptr;
+  const nst::schema::v1::InstanceReadingsArrayFloat64 *instances_as_InstanceReadingsArrayFloat64() const {
+    return instances_type() == nst::schema::v1::InstanceReadings_InstanceReadingsArrayFloat64 ? static_cast<const nst::schema::v1::InstanceReadingsArrayFloat64 *>(instances()) : nullptr;
   }
-  const nst::schema::v1::InstanceReadingsArrayByte *instance_as_InstanceReadingsArrayByte() const {
-    return instance_type() == nst::schema::v1::InstanceReadings_InstanceReadingsArrayByte ? static_cast<const nst::schema::v1::InstanceReadingsArrayByte *>(instance()) : nullptr;
+  const nst::schema::v1::InstanceReadingsArrayByte *instances_as_InstanceReadingsArrayByte() const {
+    return instances_type() == nst::schema::v1::InstanceReadings_InstanceReadingsArrayByte ? static_cast<const nst::schema::v1::InstanceReadingsArrayByte *>(instances()) : nullptr;
   }
-  const nst::schema::v1::InstanceReadingsArrayBool *instance_as_InstanceReadingsArrayBool() const {
-    return instance_type() == nst::schema::v1::InstanceReadings_InstanceReadingsArrayBool ? static_cast<const nst::schema::v1::InstanceReadingsArrayBool *>(instance()) : nullptr;
+  const nst::schema::v1::InstanceReadingsArrayBool *instances_as_InstanceReadingsArrayBool() const {
+    return instances_type() == nst::schema::v1::InstanceReadings_InstanceReadingsArrayBool ? static_cast<const nst::schema::v1::InstanceReadingsArrayBool *>(instances()) : nullptr;
   }
-  void *mutable_instance() {
-    return GetPointer<void *>(VT_INSTANCE);
+  void *mutable_instances() {
+    return GetPointer<void *>(VT_INSTANCES);
   }
   template <bool B = false>
   bool Verify(::flatbuffers::VerifierTemplate<B> &verifier) const {
     return VerifyTableStart(verifier) &&
            VerifyField<int32_t>(verifier, VT_SENSOR_ID, 4) &&
-           VerifyField<uint8_t>(verifier, VT_WINDOW_TYPE, 1) &&
-           VerifyOffset(verifier, VT_WINDOW) &&
-           VerifyWindowReadings(verifier, window(), window_type()) &&
-           VerifyField<uint8_t>(verifier, VT_INSTANCE_TYPE, 1) &&
-           VerifyOffset(verifier, VT_INSTANCE) &&
-           VerifyInstanceReadings(verifier, instance(), instance_type()) &&
+           VerifyField<uint8_t>(verifier, VT_WINDOWS_TYPE, 1) &&
+           VerifyOffset(verifier, VT_WINDOWS) &&
+           VerifyWindowReadings(verifier, windows(), windows_type()) &&
+           VerifyField<uint8_t>(verifier, VT_INSTANCES_TYPE, 1) &&
+           VerifyOffset(verifier, VT_INSTANCES) &&
+           VerifyInstanceReadings(verifier, instances(), instances_type()) &&
            verifier.EndTable();
   }
 };
 
-template<> inline const nst::schema::v1::WindowReadingsArrayInt16 *Reading::window_as<nst::schema::v1::WindowReadingsArrayInt16>() const {
-  return window_as_WindowReadingsArrayInt16();
+template<> inline const nst::schema::v1::WindowReadingsArrayInt16 *Reading::windows_as<nst::schema::v1::WindowReadingsArrayInt16>() const {
+  return windows_as_WindowReadingsArrayInt16();
 }
 
-template<> inline const nst::schema::v1::WindowReadingsArrayUint16 *Reading::window_as<nst::schema::v1::WindowReadingsArrayUint16>() const {
-  return window_as_WindowReadingsArrayUint16();
+template<> inline const nst::schema::v1::WindowReadingsArrayUint16 *Reading::windows_as<nst::schema::v1::WindowReadingsArrayUint16>() const {
+  return windows_as_WindowReadingsArrayUint16();
 }
 
-template<> inline const nst::schema::v1::WindowReadingsArrayInt32 *Reading::window_as<nst::schema::v1::WindowReadingsArrayInt32>() const {
-  return window_as_WindowReadingsArrayInt32();
+template<> inline const nst::schema::v1::WindowReadingsArrayInt32 *Reading::windows_as<nst::schema::v1::WindowReadingsArrayInt32>() const {
+  return windows_as_WindowReadingsArrayInt32();
 }
 
-template<> inline const nst::schema::v1::WindowReadingsArrayUint32 *Reading::window_as<nst::schema::v1::WindowReadingsArrayUint32>() const {
-  return window_as_WindowReadingsArrayUint32();
+template<> inline const nst::schema::v1::WindowReadingsArrayUint32 *Reading::windows_as<nst::schema::v1::WindowReadingsArrayUint32>() const {
+  return windows_as_WindowReadingsArrayUint32();
 }
 
-template<> inline const nst::schema::v1::WindowReadingsArrayInt64 *Reading::window_as<nst::schema::v1::WindowReadingsArrayInt64>() const {
-  return window_as_WindowReadingsArrayInt64();
+template<> inline const nst::schema::v1::WindowReadingsArrayInt64 *Reading::windows_as<nst::schema::v1::WindowReadingsArrayInt64>() const {
+  return windows_as_WindowReadingsArrayInt64();
 }
 
-template<> inline const nst::schema::v1::WindowReadingsArrayUint64 *Reading::window_as<nst::schema::v1::WindowReadingsArrayUint64>() const {
-  return window_as_WindowReadingsArrayUint64();
+template<> inline const nst::schema::v1::WindowReadingsArrayUint64 *Reading::windows_as<nst::schema::v1::WindowReadingsArrayUint64>() const {
+  return windows_as_WindowReadingsArrayUint64();
 }
 
-template<> inline const nst::schema::v1::WindowReadingsArrayFloat32 *Reading::window_as<nst::schema::v1::WindowReadingsArrayFloat32>() const {
-  return window_as_WindowReadingsArrayFloat32();
+template<> inline const nst::schema::v1::WindowReadingsArrayFloat32 *Reading::windows_as<nst::schema::v1::WindowReadingsArrayFloat32>() const {
+  return windows_as_WindowReadingsArrayFloat32();
 }
 
-template<> inline const nst::schema::v1::WindowReadingsArrayFloat64 *Reading::window_as<nst::schema::v1::WindowReadingsArrayFloat64>() const {
-  return window_as_WindowReadingsArrayFloat64();
+template<> inline const nst::schema::v1::WindowReadingsArrayFloat64 *Reading::windows_as<nst::schema::v1::WindowReadingsArrayFloat64>() const {
+  return windows_as_WindowReadingsArrayFloat64();
 }
 
-template<> inline const nst::schema::v1::WindowReadingsArrayByte *Reading::window_as<nst::schema::v1::WindowReadingsArrayByte>() const {
-  return window_as_WindowReadingsArrayByte();
+template<> inline const nst::schema::v1::WindowReadingsArrayByte *Reading::windows_as<nst::schema::v1::WindowReadingsArrayByte>() const {
+  return windows_as_WindowReadingsArrayByte();
 }
 
-template<> inline const nst::schema::v1::InstanceReadingsArrayInt16 *Reading::instance_as<nst::schema::v1::InstanceReadingsArrayInt16>() const {
-  return instance_as_InstanceReadingsArrayInt16();
+template<> inline const nst::schema::v1::InstanceReadingsArrayInt16 *Reading::instances_as<nst::schema::v1::InstanceReadingsArrayInt16>() const {
+  return instances_as_InstanceReadingsArrayInt16();
 }
 
-template<> inline const nst::schema::v1::InstanceReadingsArrayUint16 *Reading::instance_as<nst::schema::v1::InstanceReadingsArrayUint16>() const {
-  return instance_as_InstanceReadingsArrayUint16();
+template<> inline const nst::schema::v1::InstanceReadingsArrayUint16 *Reading::instances_as<nst::schema::v1::InstanceReadingsArrayUint16>() const {
+  return instances_as_InstanceReadingsArrayUint16();
 }
 
-template<> inline const nst::schema::v1::InstanceReadingsArrayInt32 *Reading::instance_as<nst::schema::v1::InstanceReadingsArrayInt32>() const {
-  return instance_as_InstanceReadingsArrayInt32();
+template<> inline const nst::schema::v1::InstanceReadingsArrayInt32 *Reading::instances_as<nst::schema::v1::InstanceReadingsArrayInt32>() const {
+  return instances_as_InstanceReadingsArrayInt32();
 }
 
-template<> inline const nst::schema::v1::InstanceReadingsArrayUint32 *Reading::instance_as<nst::schema::v1::InstanceReadingsArrayUint32>() const {
-  return instance_as_InstanceReadingsArrayUint32();
+template<> inline const nst::schema::v1::InstanceReadingsArrayUint32 *Reading::instances_as<nst::schema::v1::InstanceReadingsArrayUint32>() const {
+  return instances_as_InstanceReadingsArrayUint32();
 }
 
-template<> inline const nst::schema::v1::InstanceReadingsArrayInt64 *Reading::instance_as<nst::schema::v1::InstanceReadingsArrayInt64>() const {
-  return instance_as_InstanceReadingsArrayInt64();
+template<> inline const nst::schema::v1::InstanceReadingsArrayInt64 *Reading::instances_as<nst::schema::v1::InstanceReadingsArrayInt64>() const {
+  return instances_as_InstanceReadingsArrayInt64();
 }
 
-template<> inline const nst::schema::v1::InstanceReadingsArrayUint64 *Reading::instance_as<nst::schema::v1::InstanceReadingsArrayUint64>() const {
-  return instance_as_InstanceReadingsArrayUint64();
+template<> inline const nst::schema::v1::InstanceReadingsArrayUint64 *Reading::instances_as<nst::schema::v1::InstanceReadingsArrayUint64>() const {
+  return instances_as_InstanceReadingsArrayUint64();
 }
 
-template<> inline const nst::schema::v1::InstanceReadingsArrayFloat32 *Reading::instance_as<nst::schema::v1::InstanceReadingsArrayFloat32>() const {
-  return instance_as_InstanceReadingsArrayFloat32();
+template<> inline const nst::schema::v1::InstanceReadingsArrayFloat32 *Reading::instances_as<nst::schema::v1::InstanceReadingsArrayFloat32>() const {
+  return instances_as_InstanceReadingsArrayFloat32();
 }
 
-template<> inline const nst::schema::v1::InstanceReadingsArrayFloat64 *Reading::instance_as<nst::schema::v1::InstanceReadingsArrayFloat64>() const {
-  return instance_as_InstanceReadingsArrayFloat64();
+template<> inline const nst::schema::v1::InstanceReadingsArrayFloat64 *Reading::instances_as<nst::schema::v1::InstanceReadingsArrayFloat64>() const {
+  return instances_as_InstanceReadingsArrayFloat64();
 }
 
-template<> inline const nst::schema::v1::InstanceReadingsArrayByte *Reading::instance_as<nst::schema::v1::InstanceReadingsArrayByte>() const {
-  return instance_as_InstanceReadingsArrayByte();
+template<> inline const nst::schema::v1::InstanceReadingsArrayByte *Reading::instances_as<nst::schema::v1::InstanceReadingsArrayByte>() const {
+  return instances_as_InstanceReadingsArrayByte();
 }
 
-template<> inline const nst::schema::v1::InstanceReadingsArrayBool *Reading::instance_as<nst::schema::v1::InstanceReadingsArrayBool>() const {
-  return instance_as_InstanceReadingsArrayBool();
+template<> inline const nst::schema::v1::InstanceReadingsArrayBool *Reading::instances_as<nst::schema::v1::InstanceReadingsArrayBool>() const {
+  return instances_as_InstanceReadingsArrayBool();
 }
 
 struct ReadingBuilder {
@@ -5086,17 +5086,17 @@ struct ReadingBuilder {
   void add_sensor_id(int32_t sensor_id) {
     fbb_.AddElement<int32_t>(Reading::VT_SENSOR_ID, sensor_id, -1);
   }
-  void add_window_type(nst::schema::v1::WindowReadings window_type) {
-    fbb_.AddElement<uint8_t>(Reading::VT_WINDOW_TYPE, static_cast<uint8_t>(window_type), 0);
+  void add_windows_type(nst::schema::v1::WindowReadings windows_type) {
+    fbb_.AddElement<uint8_t>(Reading::VT_WINDOWS_TYPE, static_cast<uint8_t>(windows_type), 0);
   }
-  void add_window(::flatbuffers::Offset<void> window) {
-    fbb_.AddOffset(Reading::VT_WINDOW, window);
+  void add_windows(::flatbuffers::Offset<void> windows) {
+    fbb_.AddOffset(Reading::VT_WINDOWS, windows);
   }
-  void add_instance_type(nst::schema::v1::InstanceReadings instance_type) {
-    fbb_.AddElement<uint8_t>(Reading::VT_INSTANCE_TYPE, static_cast<uint8_t>(instance_type), 0);
+  void add_instances_type(nst::schema::v1::InstanceReadings instances_type) {
+    fbb_.AddElement<uint8_t>(Reading::VT_INSTANCES_TYPE, static_cast<uint8_t>(instances_type), 0);
   }
-  void add_instance(::flatbuffers::Offset<void> instance) {
-    fbb_.AddOffset(Reading::VT_INSTANCE, instance);
+  void add_instances(::flatbuffers::Offset<void> instances) {
+    fbb_.AddOffset(Reading::VT_INSTANCES, instances);
   }
   explicit ReadingBuilder(::flatbuffers::FlatBufferBuilder &_fbb)
         : fbb_(_fbb) {
@@ -5112,16 +5112,16 @@ struct ReadingBuilder {
 inline ::flatbuffers::Offset<Reading> CreateReading(
     ::flatbuffers::FlatBufferBuilder &_fbb,
     int32_t sensor_id = -1,
-    nst::schema::v1::WindowReadings window_type = nst::schema::v1::WindowReadings_NONE,
-    ::flatbuffers::Offset<void> window = 0,
-    nst::schema::v1::InstanceReadings instance_type = nst::schema::v1::InstanceReadings_NONE,
-    ::flatbuffers::Offset<void> instance = 0) {
+    nst::schema::v1::WindowReadings windows_type = nst::schema::v1::WindowReadings_NONE,
+    ::flatbuffers::Offset<void> windows = 0,
+    nst::schema::v1::InstanceReadings instances_type = nst::schema::v1::InstanceReadings_NONE,
+    ::flatbuffers::Offset<void> instances = 0) {
   ReadingBuilder builder_(_fbb);
-  builder_.add_instance(instance);
-  builder_.add_window(window);
+  builder_.add_instances(instances);
+  builder_.add_windows(windows);
   builder_.add_sensor_id(sensor_id);
-  builder_.add_instance_type(instance_type);
-  builder_.add_window_type(window_type);
+  builder_.add_instances_type(instances_type);
+  builder_.add_windows_type(windows_type);
   return builder_.Finish();
 }
 

@@ -83,7 +83,7 @@ struct PowerSetting
     std::optional<wire::UUID> device_urn; ///< the default device when unset
     wire::UUID uuid;
     uint32_t index;
-    float watts;
+    float watts; ///< unused by a query
 };
 
 struct Options
@@ -96,6 +96,7 @@ struct Options
     std::optional<wire::UUID> device;
     uint64_t request_id = 1;
     std::vector<PowerSetting> settings;
+    std::vector<PowerSetting> queries;
 };
 
 }
@@ -104,19 +105,24 @@ struct Options
 static void print_usage(const char *program)
 {
 #ifndef NST_DISABLE_QUIC
-    fmt::print(stderr, "usage: {} <url> [--cert FILE --key FILE] [--device URN] [--cpu LOCATOR=WATTS]... [--gpu LOCATOR=WATTS]... [--request-id N]\n", program);
-    fmt::print(stderr, "Waits for an actuation announcement on <url>, prints it, then sends one request with the\n");
-    fmt::print(stderr, "given knobs and prints the response. <url> is a tcp:// URL, or quic://[host]:port\n");
-    fmt::print(stderr, "to listen for a gateway's QUIC stream output with a PEM --cert and --key. URN and UUID are 32 hex\n");
+    fmt::print(stderr, "usage: {} <url> [--cert FILE --key FILE] [--device URN] [--cpu LOCATOR=WATTS]... [--gpu LOCATOR=WATTS]...\n", program);
+    fmt::print(stderr, "       [--query-cpu LOCATOR]... [--query-gpu LOCATOR]... [--request-id N]\n");
+    fmt::print(stderr, "Waits for an actuation announcement on <url> and prints it. Then sends one actuation request with\n");
+    fmt::print(stderr, "the --cpu and --gpu knobs, and one query request with the --query-cpu and --query-gpu knobs, and\n");
+    fmt::print(stderr, "prints each response. <url> is a tcp:// URL, or quic://[host]:port to listen for a gateway's QUIC\n");
+    fmt::print(stderr, "stream output with a PEM --cert and --key. URN and UUID are 32 hex\n");
 #else
-    fmt::print(stderr, "usage: {} <url> [--device URN] [--cpu LOCATOR=WATTS]... [--gpu LOCATOR=WATTS]... [--request-id N]\n", program);
-    fmt::print(stderr, "Waits for an actuation announcement on <url>, prints it, then sends one request with the\n");
-    fmt::print(stderr, "given knobs and prints the response. <url> is a tcp:// URL. URN and UUID are 32 hex\n");
+    fmt::print(stderr, "usage: {} <url> [--device URN] [--cpu LOCATOR=WATTS]... [--gpu LOCATOR=WATTS]...\n", program);
+    fmt::print(stderr, "       [--query-cpu LOCATOR]... [--query-gpu LOCATOR]... [--request-id N]\n");
+    fmt::print(stderr, "Waits for an actuation announcement on <url> and prints it. Then sends one actuation request with\n");
+    fmt::print(stderr, "the --cpu and --gpu knobs, and one query request with the --query-cpu and --query-gpu knobs, and\n");
+    fmt::print(stderr, "prints each response. <url> is a tcp:// URL. URN and UUID are 32 hex\n");
 #endif
     fmt::print(stderr, "digits (dashes are ignored); the device defaults to the first announced knob's device.\n");
     fmt::print(stderr, "LOCATOR is [URN/]UUID:INDEX, or for a gateway to complete, UUID alone or :INDEX alone; a URN/\n");
     fmt::print(stderr, "prefix overrides the device, so one request can reach the devices of several hosts behind a gateway.\n");
-    fmt::print(stderr, "e.g. {} 'tcp://:9100?listen' --gpu a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0:1=400\n", program);
+    fmt::print(stderr, "The query is sent after the actuation completes, with request id N+1 when both are sent.\n");
+    fmt::print(stderr, "e.g. {} 'tcp://:9100?listen' --gpu a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0:1=400 --query-gpu a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0:1\n", program);
 }
 
 
@@ -174,14 +180,10 @@ static std::string device_of(const wire::DeviceLocator *device)
 }
 
 
-// A gateway completes a locator given as UUID alone (index 0 is sent) or :INDEX alone (a zero UUID is sent)
-static std::optional<actuate::PowerSetting> parse_setting(wire::KnobType type, std::string_view text)
+// A gateway completes a locator given as UUID alone (index 4294967295, unavailable, is sent) or :INDEX alone (a zero UUID is sent)
+static std::optional<actuate::PowerSetting> parse_locator(wire::KnobType type, std::string_view locator)
 {
-    const size_t equals = text.find('=');
-    if(equals == std::string_view::npos)
-        return std::nullopt;
-    std::string_view locator = text.substr(0, equals);
-    actuate::PowerSetting setting{ type, std::nullopt, wire::UUID(), 0, 0.0F };
+    actuate::PowerSetting setting{ type, std::nullopt, wire::UUID(), std::numeric_limits<uint32_t>::max(), 0.0F };
     if(const size_t slash = locator.find('/'); slash != std::string_view::npos)
     {
         setting.device_urn = parse_uuid(locator.substr(0, slash));
@@ -200,7 +202,20 @@ static std::optional<actuate::PowerSetting> parse_setting(wire::KnobType type, s
             return std::nullopt;
         setting.uuid = *uuid;
     }
-    if((colon != std::string_view::npos && !parse_number(locator.substr(colon + 1), setting.index)) || !parse_number(text.substr(equals + 1), setting.watts))
+    if(colon != std::string_view::npos && !parse_number(locator.substr(colon + 1), setting.index))
+        return std::nullopt;
+    return setting;
+}
+
+
+// LOCATOR=WATTS
+static std::optional<actuate::PowerSetting> parse_setting(wire::KnobType type, std::string_view text)
+{
+    const size_t equals = text.find('=');
+    if(equals == std::string_view::npos)
+        return std::nullopt;
+    auto setting = parse_locator(type, text.substr(0, equals));
+    if(!setting || !parse_number(text.substr(equals + 1), setting->watts))
         return std::nullopt;
     return setting;
 }
@@ -222,6 +237,13 @@ static std::optional<actuate::Options> parse_options(int argc, char *argv[])
             if(!setting)
                 return std::nullopt;
             options.settings.push_back(*setting);
+        }
+        else if(flag == "--query-cpu" || flag == "--query-gpu")
+        {
+            const auto query = parse_locator(flag == "--query-cpu" ? wire::KnobType_CPUPower : wire::KnobType_GPUPower, value);
+            if(!query)
+                return std::nullopt;
+            options.queries.push_back(*query);
         }
         else if(flag == "--device")
         {
@@ -255,18 +277,38 @@ static const Root *verified(const std::vector<uint8_t> &body)
 }
 
 
+static wire::DeviceLocator locator_of(const actuate::PowerSetting &setting, const wire::UUID &device_urn)
+{
+    return wire::DeviceLocator(setting.device_urn.value_or(device_urn), setting.uuid, setting.index);
+}
+
+
 static std::vector<uint8_t> build_request(const actuate::Options &options, const wire::UUID &device_urn)
 {
     flatbuffers::FlatBufferBuilder builder;
     std::vector<flatbuffers::Offset<wire::Knob>> knobs;
     for(const actuate::PowerSetting &setting : options.settings)
     {
-        const wire::DeviceLocator device(setting.device_urn.value_or(device_urn), setting.uuid, setting.index);
+        const wire::DeviceLocator device = locator_of(setting, device_urn);
         const auto knob =
             setting.type == wire::KnobType_CPUPower ? wire::CreateCPUPowerKnob(builder, &device, setting.watts).Union() : wire::CreateGPUBasePowerWatts(builder, &device, setting.watts).Union();
         knobs.push_back(wire::CreateKnob(builder, static_cast<wire::UKnob>(setting.type), knob));
     }
     builder.Finish(wire::CreateActuationRequestDirect(builder, options.request_id, &knobs));
+    return std::vector<uint8_t>(builder.GetBufferPointer(), builder.GetBufferPointer() + builder.GetSize());
+}
+
+
+static std::vector<uint8_t> build_query(const actuate::Options &options, uint64_t request_id, const wire::UUID &device_urn)
+{
+    flatbuffers::FlatBufferBuilder builder;
+    std::vector<flatbuffers::Offset<wire::KnobDescriptor>> queries;
+    for(const actuate::PowerSetting &query : options.queries)
+    {
+        const wire::DeviceLocator device = locator_of(query, device_urn);
+        queries.push_back(wire::CreateKnobDescriptor(builder, query.type, &device));
+    }
+    builder.Finish(wire::CreateQueryRequestDirect(builder, request_id, &queries));
     return std::vector<uint8_t>(builder.GetBufferPointer(), builder.GetBufferPointer() + builder.GetSize());
 }
 
@@ -304,10 +346,13 @@ static std::vector<wire::UUID> named_devices(const actuate::Options &options)
     std::vector<wire::UUID> devices;
     if(options.device)
         devices.push_back(*options.device);
-    for(const actuate::PowerSetting &setting : options.settings)
+    for(const auto *knobs : { &options.settings, &options.queries })
     {
-        if(setting.device_urn)
-            devices.push_back(*setting.device_urn);
+        for(const actuate::PowerSetting &setting : *knobs)
+        {
+            if(setting.device_urn)
+                devices.push_back(*setting.device_urn);
+        }
     }
     return devices;
 }
@@ -325,15 +370,74 @@ static void print_announcement(const wire::ActuationAnnouncement &announcement)
 
 static void print_response(const wire::ActuationResponse &response, const actuate::Options &options, const wire::UUID &device_urn)
 {
-    fmt::print("response to request {}: {}\n", response.request_id(), wire::EnumNameActuationStatusCode(response.status()));
+    fmt::print("response to request {}: {}\n", response.request_id(), wire::EnumNameStatusCode(response.status()));
     if(!response.knob_statuses())
         return;
     for(size_t index = 0; index < response.knob_statuses()->size() && index < options.settings.size(); ++index)
     {
         const actuate::PowerSetting &setting = options.settings[index];
-        const wire::DeviceLocator device(setting.device_urn.value_or(device_urn), setting.uuid, setting.index);
-        const auto status = static_cast<wire::ActuationStatusCode>(response.knob_statuses()->Get(static_cast<flatbuffers::uoffset_t>(index)));
-        fmt::print("  {} knob {}: {}\n", wire::EnumNameKnobType(setting.type), device_of(&device), wire::EnumNameActuationStatusCode(status));
+        const wire::DeviceLocator device = locator_of(setting, device_urn);
+        const auto status = static_cast<wire::StatusCode>(response.knob_statuses()->Get(static_cast<flatbuffers::uoffset_t>(index)));
+        fmt::print("  {} knob {}: {}\n", wire::EnumNameKnobType(setting.type), device_of(&device), wire::EnumNameStatusCode(status));
+    }
+}
+
+
+// Prints each queried knob's status and value, with the locator the host read it from
+static void print_query_response(const wire::QueryResponse &response, const actuate::Options &options, const wire::UUID &device_urn)
+{
+    fmt::print("response to query {}: {}\n", response.request_id(), wire::EnumNameStatusCode(response.status()));
+    for(size_t index = 0; index < options.queries.size(); ++index)
+    {
+        const auto position = static_cast<flatbuffers::uoffset_t>(index);
+        const actuate::PowerSetting &query = options.queries[index];
+        const wire::DeviceLocator requested = locator_of(query, device_urn);
+        const wire::Knob *knob = response.responses() && position < response.responses()->size() ? response.responses()->Get(position) : nullptr;
+        const bool has_status = response.knob_statuses() && position < response.knob_statuses()->size();
+        const char *status = has_status ? wire::EnumNameStatusCode(static_cast<wire::StatusCode>(response.knob_statuses()->Get(position))) : "-";
+        if(const auto *cpu = knob ? knob->knob_as_CPUPowerKnob() : nullptr)
+            fmt::print("  {} knob {}: {} {} W\n", wire::EnumNameKnobType(query.type), device_of(cpu->device()), status, cpu->value());
+        else if(const auto *gpu = knob ? knob->knob_as_GPUBasePowerWatts() : nullptr)
+            fmt::print("  {} knob {}: {} {} W\n", wire::EnumNameKnobType(query.type), device_of(gpu->device()), status, gpu->value());
+        else
+            fmt::print("  {} knob {}: {}\n", wire::EnumNameKnobType(query.type), device_of(&requested), status);
+    }
+}
+
+
+// Sends one request to the announcing peer and waits for the response with its id; returns an exit code.
+template<typename Response, typename Print>
+static int exchange(nst::NetworkTransport &transport, actuate::Inbox &inbox, const nst::NetworkPeer &peer, uint32_t request_type_id, const std::vector<uint8_t> &request, uint32_t response_type_id,
+    uint64_t request_id, Print print)
+{
+    if(request.size() > std::numeric_limits<uint16_t>::max())
+    {
+        fmt::print(stderr, "error: the request does not fit in one payload\n");
+        return 1;
+    }
+    const auto size = static_cast<uint16_t>(request.size());
+    const bool sent = transport.AddPayload(nst::IANA_NVIDIA_ID, request_type_id, request.data(), size) && transport.DispatchPayloads(&peer);
+    if(!sent)
+    {
+        fmt::print(stderr, "error: the announcing peer disconnected\n");
+        return 2;
+    }
+
+    const auto deadline = std::chrono::steady_clock::now() + WAIT_TIMEOUT;
+    while(true)
+    {
+        const std::optional<actuate::Payload> payload = inbox.Pop(response_type_id, deadline);
+        if(!payload)
+        {
+            fmt::print(stderr, "error: no response received\n");
+            return 2;
+        }
+        // Another connected peer may reuse the request id
+        if(const auto *response = verified<Response>(payload->data); response && response->request_id() == request_id && payload->peer.connection == peer.connection)
+        {
+            print(*response);
+            return 0;
+        }
     }
 }
 
@@ -403,42 +507,27 @@ int main(int argc, char *argv[])
                 device = first_device(*announcement);
             awaited.erase(std::remove_if(awaited.begin(), awaited.end(), [announcement](const wire::UUID &urn) { return announces(*announcement, urn); }), awaited.end());
         }
-        if(options->settings.empty())
+        if(options->settings.empty() && options->queries.empty())
             return 0;
         if(!device)
         {
             fmt::print(stderr, "error: no device to actuate\n");
             return 1;
         }
-        const std::vector<uint8_t> request = build_request(*options, *device);
-        if(request.size() > std::numeric_limits<uint16_t>::max())
-        {
-            fmt::print(stderr, "error: the request does not fit in one payload\n");
-            return 1;
-        }
-        const auto size = static_cast<uint16_t>(request.size());
-        const bool sent = transport->AddPayload(nst::IANA_NVIDIA_ID, nst::PAYLOAD_TYPE_ACTUATION_REQUEST_V1, request.data(), size) && transport->DispatchPayloads(&*peer);
-        if(!sent)
-        {
-            fmt::print(stderr, "error: the announcing peer disconnected\n");
-            return 2;
-        }
 
-        const auto response_deadline = std::chrono::steady_clock::now() + WAIT_TIMEOUT;
-        while(true)
+        if(!options->settings.empty())
         {
-            const std::optional<actuate::Payload> payload = inbox.Pop(nst::PAYLOAD_TYPE_ACTUATION_RESPONSE_V1, response_deadline);
-            if(!payload)
-            {
-                fmt::print(stderr, "error: no response received\n");
-                return 2;
-            }
-            if(const auto *response = verified<wire::ActuationResponse>(payload->data); response && response->request_id() == options->request_id)
-            {
-                print_response(*response, *options, *device);
-                return 0;
-            }
+            const int result = exchange<wire::ActuationResponse>(*transport, inbox, *peer, nst::PAYLOAD_TYPE_ACTUATION_REQUEST_V1, build_request(*options, *device),
+                nst::PAYLOAD_TYPE_ACTUATION_RESPONSE_V1, options->request_id, [&options, &device](const wire::ActuationResponse &response) { print_response(response, *options, *device); });
+            if(result != 0)
+                return result;
         }
+        if(options->queries.empty())
+            return 0;
+        // Run after the actuation, so a set knob can be read back in one run
+        const uint64_t query_id = options->settings.empty() ? options->request_id : options->request_id + 1;
+        return exchange<wire::QueryResponse>(*transport, inbox, *peer, nst::PAYLOAD_TYPE_QUERY_REQUEST_V1, build_query(*options, query_id, *device), nst::PAYLOAD_TYPE_QUERY_RESPONSE_V1, query_id,
+            [&options, &device](const wire::QueryResponse &response) { print_query_response(response, *options, *device); });
     }
     catch(const std::exception &error)
     {

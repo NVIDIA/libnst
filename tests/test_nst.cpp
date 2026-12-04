@@ -1914,7 +1914,7 @@ TEST_CASE("Concurrent telemetry producers do not race dispatch or clearing", "[n
     for(const auto &packet : fixture.fake_transport->packets)
     {
         const auto *timeseries = parse_timeseries_payload(packet);
-        const auto *items = timeseries->readings()->Get(0)->instance_as_InstanceReadingsArrayInt32()->items();
+        const auto *items = timeseries->readings()->Get(0)->instances_as_InstanceReadingsArrayInt32()->items();
         for(const auto *item : *items)
             value_count += item->values()->size();
     }
@@ -1937,7 +1937,7 @@ TEST_CASE("Interval mode - interval_ms round-trips the uint16 wire field", "[nst
         REQUIRE(fixture.nst->Dispatch());
 
         const auto *payload = parse_timeseries_payload(fixture.fake_transport->packets.back());
-        const auto *items = payload->readings()->Get(0)->instance_as_InstanceReadingsArrayInt16()->items();
+        const auto *items = payload->readings()->Get(0)->instances_as_InstanceReadingsArrayInt16()->items();
         REQUIRE(items->size() == 1);
         const auto interval = items->Get(0)->interval_ms();
         fixture.device->ReleaseReading(reading);
@@ -1965,12 +1965,18 @@ TEST_CASE("Device URNs use UUIDv8 field packing", "[nst][device][urn]")
         REQUIRE(payload->device_uuidv8()->namespace_().iana_id() == iana_id);
         REQUIRE(payload->device_uuidv8()->namespace_().schema_id() == packed_schema_id);
         REQUIRE(payload->device_uuidv8()->device_id() == packed_device_id);
+        // The wire bytes taken as they are form a UUIDv8: version 8 in byte 6, variant 10b in byte 8
+        std::array<uint8_t, 16> bytes{};
+        static_assert(sizeof(*payload->device_uuidv8()) == bytes.size());
+        memcpy(bytes.data(), payload->device_uuidv8(), bytes.size());
+        CHECK(bytes[6] >> 4U == 8);
+        CHECK(bytes[8] >> 6U == 2);
         device->ReleaseReading(reading);
     };
 
-    verify(0, 0, 0, 0x00008000U, 0x8000000000000000ULL);
-    verify(0x12345678U, 0x01234567U, 0x0123456789ABCDEFULL, 0x12348567U, 0x8123456789ABCDEFULL);
-    verify(0xFFFFFFFFU, 0x0FFFFFFFU, 0x3FFFFFFFFFFFFFFFULL, 0xFFFF8FFFU, 0xBFFFFFFFFFFFFFFFULL);
+    verify(0, 0, 0, 0x00800000U, 0x0000000000000080ULL);
+    verify(0x12345678U, 0x01234567U, 0x0123456789ABCDEFULL, 0x12834567U, 0x048D159E26AF37AFULL);
+    verify(0xFFFFFFFFU, 0x0FFFFFFFU, 0x3FFFFFFFFFFFFFFFULL, 0xFF8FFFFFU, 0xFFFFFFFFFFFFFFBFULL);
 }
 
 TEST_CASE("Device creation validates identity and is idempotent", "[nst][device][urn]")
@@ -2036,8 +2042,8 @@ TEST_CASE("Devices isolate telemetry and share a composite global manifest", "[n
     REQUIRE(std::equal(std::begin(other_raw_data), std::end(other_raw_data), payloads[3].data));
     const auto *first_payload = flatbuffers::GetRoot<nst::protocol::Timeseries>(payloads[0].data);
     const auto *second_payload = flatbuffers::GetRoot<nst::protocol::Timeseries>(payloads[1].data);
-    REQUIRE(first_payload->device_uuidv8()->namespace_().schema_id() == 0x00008001U);
-    REQUIRE(second_payload->device_uuidv8()->namespace_().schema_id() == 0x00008002U);
+    REQUIRE(first_payload->device_uuidv8()->namespace_().schema_id() == 0x00800001U);
+    REQUIRE(second_payload->device_uuidv8()->namespace_().schema_id() == 0x00800002U);
     REQUIRE(first_payload->readings()->Get(0)->sensor_id() == sensor_id);
     REQUIRE(second_payload->readings()->Get(0)->sensor_id() == sensor_id);
     REQUIRE(first_payload->snapshots()->Get(0)->readings()->Get(0)->sensor_id() == sensor_id);
@@ -2058,8 +2064,8 @@ TEST_CASE("Devices isolate telemetry and share a composite global manifest", "[n
     REQUIRE(fixture.fake_transport->packets.size() == 1);
     const auto *manifest = parse_sensor_manifest_payload(fixture.fake_transport->packets[0]);
     REQUIRE(manifest->sensors()->size() == 2);
-    REQUIRE(manifest->sensors()->Get(0)->device_uuidv8()->namespace_().schema_id() == 0x00008001U);
-    REQUIRE(manifest->sensors()->Get(1)->device_uuidv8()->namespace_().schema_id() == 0x00008002U);
+    REQUIRE(manifest->sensors()->Get(0)->device_uuidv8()->namespace_().schema_id() == 0x00800001U);
+    REQUIRE(manifest->sensors()->Get(1)->device_uuidv8()->namespace_().schema_id() == 0x00800002U);
 
     second_sensor.unit = PLDMSensorUnits::RPM;
     other->AddSensor(second_sensor);
@@ -2206,7 +2212,7 @@ TEST_CASE("C wrapper API - typed readings", "[c-api][wrapper][readings]")
         REQUIRE(timeseries->readings() != nullptr);
         REQUIRE(timeseries->readings()->size() == 1);
         REQUIRE(timeseries->readings()->Get(0)->sensor_id() == sensor_id);
-        REQUIRE(timeseries->readings()->Get(0)->instance_type() == expected_type);
+        REQUIRE(timeseries->readings()->Get(0)->instances_type() == expected_type);
 
         REQUIRE(nst_device_release_reading(c_nst.Device(), reading) == NST_STATUS_OK);
     };
@@ -2252,11 +2258,11 @@ TEST_CASE("Readings - 64-bit values and windows round-trip", "[nst][reading][pre
         REQUIRE(fixture.nst->Dispatch());
 
         const nst::protocol::Reading *parsed = parse_timeseries_payload(fixture.fake_transport->packets[0])->readings()->Get(0);
-        const auto *values = parsed->instance_as_InstanceReadingsArrayInt64()->items()->Get(0)->values();
+        const auto *values = parsed->instances_as_InstanceReadingsArrayInt64()->items()->Get(0)->values();
         REQUIRE(values->size() == 2);
         REQUIRE(values->Get(0) == std::numeric_limits<int64_t>::min());
         REQUIRE(values->Get(1) == std::numeric_limits<int64_t>::max());
-        const auto *parsed_window = parsed->window_as_WindowReadingsArrayInt64()->items()->Get(0);
+        const auto *parsed_window = parsed->windows_as_WindowReadingsArrayInt64()->items()->Get(0);
         REQUIRE(parsed_window->min() == -window_bound);
         REQUIRE(parsed_window->max() == window_bound);
         fixture.device->ReleaseReading(reading);
@@ -2270,10 +2276,10 @@ TEST_CASE("Readings - 64-bit values and windows round-trip", "[nst][reading][pre
         REQUIRE(fixture.nst->Dispatch());
 
         const nst::protocol::Reading *parsed = parse_timeseries_payload(fixture.fake_transport->packets[0])->readings()->Get(0);
-        const auto *values = parsed->instance_as_InstanceReadingsArrayUint64()->items()->Get(0)->values();
+        const auto *values = parsed->instances_as_InstanceReadingsArrayUint64()->items()->Get(0)->values();
         REQUIRE(values->size() == 1);
         REQUIRE(values->Get(0) == std::numeric_limits<uint64_t>::max());
-        const auto *parsed_window = parsed->window_as_WindowReadingsArrayUint64()->items()->Get(0);
+        const auto *parsed_window = parsed->windows_as_WindowReadingsArrayUint64()->items()->Get(0);
         REQUIRE(parsed_window->min() == 0);
         REQUIRE(parsed_window->max() == static_cast<uint64_t>(window_bound));
         fixture.device->ReleaseReading(reading);
@@ -2317,14 +2323,14 @@ TEST_CASE("C wrapper API - 64-bit window extrema are validated before buffering"
     const auto *parsed = parse_timeseries_payload(fixture.fake_transport->packets.back())->readings()->Get(0);
     if(precision == NST_PRECISION_INT64)
     {
-        const auto *items = parsed->window_as_WindowReadingsArrayInt64()->items();
+        const auto *items = parsed->windows_as_WindowReadingsArrayInt64()->items();
         REQUIRE(items->size() == 1);
         REQUIRE(items->Get(0)->min() == std::numeric_limits<int64_t>::min());
         REQUIRE(items->Get(0)->max() == static_cast<int64_t>(valid.max));
     }
     else
     {
-        const auto *items = parsed->window_as_WindowReadingsArrayUint64()->items();
+        const auto *items = parsed->windows_as_WindowReadingsArrayUint64()->items();
         REQUIRE(items->size() == 1);
         REQUIRE(items->Get(0)->min() == 0);
         REQUIRE(items->Get(0)->max() == static_cast<uint64_t>(valid.max));
@@ -2520,8 +2526,8 @@ TEST_CASE("C wrapper API - sensor manifest", "[c-api][wrapper][manifest]")
     REQUIRE(manifest->sensors()->Get(0)->sensor_id() == sensor.sensor_id);
     REQUIRE(manifest->sensors()->Get(0)->device_uuidv8() != nullptr);
     REQUIRE(manifest->sensors()->Get(0)->device_uuidv8()->namespace_().iana_id() == kTestDeviceIanaId);
-    REQUIRE(manifest->sensors()->Get(0)->device_uuidv8()->namespace_().schema_id() == 0x00008001U);
-    REQUIRE(manifest->sensors()->Get(0)->device_uuidv8()->device_id() == 0x8000000000000001ULL);
+    REQUIRE(manifest->sensors()->Get(0)->device_uuidv8()->namespace_().schema_id() == 0x00800001U);
+    REQUIRE(manifest->sensors()->Get(0)->device_uuidv8()->device_id() == 0x0000000000000081ULL);
     REQUIRE(manifest->sensors()->Get(0)->unit_type() == nst::protocol::Unit_PLDMUnit);
     REQUIRE(manifest->sensors()->Get(0)->device_detail() != nullptr);
     REQUIRE(manifest->sensors()->Get(0)->device_detail()->model_name()->str() == "PowerSensor");
@@ -2759,7 +2765,7 @@ TEST_CASE("Nst - Complete UDP workflow integration test", "[nst][integration]")
         REQUIRE(timeseries->readings()->size() == 1);
         const auto *reading = timeseries->readings()->Get(0);
         REQUIRE(reading->sensor_id() == 0x000B);
-        const auto *values = reading->instance_as_InstanceReadingsArrayInt16()->items()->Get(0)->values();
+        const auto *values = reading->instances_as_InstanceReadingsArrayInt16()->items()->Get(0)->values();
         REQUIRE(values->size() == 4);
         for(flatbuffers::uoffset_t i = 0; i < values->size(); ++i)
             CHECK(values->Get(i) == static_cast<int16_t>(230 + 2 * i));
@@ -2855,19 +2861,19 @@ TEST_CASE("Timeseries non-uniform start_ms alignment", "[nst][timeseries][start_
 
         const nst::protocol::Reading *reading = timeseries->readings()->Get(0);
         REQUIRE(reading != nullptr);
-        REQUIRE(reading->instance_type() == expected_type);
+        REQUIRE(reading->instances_type() == expected_type);
 
         if(expected_type == nst::protocol::InstanceReadings_InstanceReadingsArrayInt16)
         {
-            verify_aligned_start_ms_and_offsets(reading->instance_as_InstanceReadingsArrayInt16(), capture.before_add_ms, capture.after_add_ms);
+            verify_aligned_start_ms_and_offsets(reading->instances_as_InstanceReadingsArrayInt16(), capture.before_add_ms, capture.after_add_ms);
         }
         else if(expected_type == nst::protocol::InstanceReadings_InstanceReadingsArrayFloat32)
         {
-            verify_aligned_start_ms_and_offsets(reading->instance_as_InstanceReadingsArrayFloat32(), capture.before_add_ms, capture.after_add_ms);
+            verify_aligned_start_ms_and_offsets(reading->instances_as_InstanceReadingsArrayFloat32(), capture.before_add_ms, capture.after_add_ms);
         }
         else
         {
-            verify_aligned_start_ms_and_offsets(reading->instance_as_InstanceReadingsArrayFloat64(), capture.before_add_ms, capture.after_add_ms);
+            verify_aligned_start_ms_and_offsets(reading->instances_as_InstanceReadingsArrayFloat64(), capture.before_add_ms, capture.after_add_ms);
         }
     };
 
@@ -2908,9 +2914,9 @@ TEST_CASE("Coverage - Non-uniform readings split on 16-bit timestamp offset over
 
     const nst::protocol::Reading *parsed_reading = timeseries->readings()->Get(0);
     REQUIRE(parsed_reading != nullptr);
-    REQUIRE(parsed_reading->instance_type() == nst::protocol::InstanceReadings_InstanceReadingsArrayFloat32);
+    REQUIRE(parsed_reading->instances_type() == nst::protocol::InstanceReadings_InstanceReadingsArrayFloat32);
 
-    const auto *readings_array = parsed_reading->instance_as_InstanceReadingsArrayFloat32();
+    const auto *readings_array = parsed_reading->instances_as_InstanceReadingsArrayFloat32();
     REQUIRE(readings_array != nullptr);
     REQUIRE(readings_array->items() != nullptr);
     REQUIRE(readings_array->items()->size() == 2);
@@ -3924,7 +3930,7 @@ TEST_CASE("Interval mode - All precision types dispatch with uniform interval", 
         REQUIRE(timeseries->readings() != nullptr);
         REQUIRE(timeseries->readings()->size() == 1);
         const nst::protocol::Reading *parsed = timeseries->readings()->Get(0);
-        REQUIRE(parsed->instance_type() == expected_type);
+        REQUIRE(parsed->instances_type() == expected_type);
     };
 
     SECTION("INT16")
@@ -4022,7 +4028,7 @@ TEST_CASE("Coverage - Sensor manifest empty optional fields", "[nst][coverage][m
     SensorInfo manifest_sensor;
     manifest_sensor.sensor_id = 0x0001;
     manifest_sensor.redfish_metadata = RedfishSensorMetadata{ .path = "" };
-    const DeviceURN urn{ kTestDeviceIanaId, 0x00008001U, 0x8000000000000001ULL };
+    const DeviceURN urn{ kTestDeviceIanaId, 0x00800001U, 0x0000000000000081ULL };
     manager.AddSensor(urn, std::move(manifest_sensor));
 
     CapturingTransport transport;
@@ -4125,7 +4131,7 @@ TEST_CASE("Sensor manifest - DispatchSensorManifest sends only the given sensors
     for(flatbuffers::uoffset_t i = 0; i < 2; ++i)
     {
         REQUIRE(manifest->sensors()->Get(i)->sensor_id() == ids[i]);
-        REQUIRE(manifest->sensors()->Get(i)->device_uuidv8()->namespace_().schema_id() == 0x00008001U);
+        REQUIRE(manifest->sensors()->Get(i)->device_uuidv8()->namespace_().schema_id() == 0x00800001U);
     }
     REQUIRE(NstUnitTest::ManifestDeadline(fixture.nst) == deadline);
 }
@@ -4871,7 +4877,7 @@ TEST_CASE("Reading - All precision types round-trip to typed instance unions", "
         REQUIRE(timeseries->readings()->size() == 1);
         const nst::protocol::Reading *parsed = timeseries->readings()->Get(0);
         REQUIRE(parsed->sensor_id() == 0x0038);
-        REQUIRE(parsed->instance_type() == expected_type);
+        REQUIRE(parsed->instances_type() == expected_type);
     };
 
     SECTION("INT16")
@@ -4916,7 +4922,7 @@ TEST_CASE("Reading - Window readings round-trip to typed WindowReadings unions",
         REQUIRE(timeseries->readings() != nullptr);
         REQUIRE(timeseries->readings()->size() == 1);
         const nst::protocol::Reading *parsed = timeseries->readings()->Get(0);
-        REQUIRE(parsed->window_type() == expected_type);
+        REQUIRE(parsed->windows_type() == expected_type);
     };
 
     SECTION("INT16")
@@ -5504,7 +5510,7 @@ TEST_CASE("Core aggregate - overhead participates in transactional overflow", "[
     {
         CHECK(packet.size() <= limit);
         AggregateView view(packet);
-        total_values += view.root->aggregate_readings()->Get(0)->value_as_Timeseries()->readings()->Get(0)->instance_as_InstanceReadingsArrayInt32()->items()->Get(0)->values()->size();
+        total_values += view.root->aggregate_readings()->Get(0)->value_as_Timeseries()->readings()->Get(0)->instances_as_InstanceReadingsArrayInt32()->items()->Get(0)->values()->size();
     }
     CHECK(total_values == 12);
     fixture.fake_transport->packets.clear();
@@ -5600,7 +5606,7 @@ TEST_CASE("Core aggregate - worker uses current UUID with concurrent producers",
     fixture.nst->SetConfig(ConfigKey::TELEMETRY_AUTO_SEND, false);
     AggregateView view(fixture.fake_transport->packets.back());
     CHECK(std::equal(uuid.begin(), uuid.end(), view.root->system_id()->begin()));
-    const auto *values = view.root->aggregate_readings()->Get(0)->value_as_Timeseries()->readings()->Get(0)->instance_as_InstanceReadingsArrayInt32()->items()->Get(0)->values();
+    const auto *values = view.root->aggregate_readings()->Get(0)->value_as_Timeseries()->readings()->Get(0)->instances_as_InstanceReadingsArrayInt32()->items()->Get(0)->values();
     REQUIRE(values->size() == 100);
     for(int32_t i = 0; i < 100; ++i)
         CHECK(values->Get(i) == i);
@@ -5689,7 +5695,7 @@ TEST_CASE("Core aggregate - window and snapshot additions flush and roll back", 
         AggregateView view(packet);
         const auto *timeseries = view.root->aggregate_readings()->Get(0)->value_as_Timeseries();
         if(timeseries->readings()->size())
-            entries += timeseries->readings()->Get(0)->window_as_WindowReadingsArrayInt32()->items()->size();
+            entries += timeseries->readings()->Get(0)->windows_as_WindowReadingsArrayInt32()->items()->size();
         if(timeseries->snapshots())
             entries += timeseries->snapshots()->Get(0)->readings()->size();
     }

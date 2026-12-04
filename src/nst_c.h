@@ -136,6 +136,17 @@ extern "C"
     typedef nst_actuation_status_t (*nst_power_knob_callback_t)(void *user_data, nst_device_locator_t const *device, float watts);
 
     /**
+     * @brief Reads the current power limit of one knob
+     * @details Runs on the actuation I/O thread under the same rules as nst_power_knob_callback_t. The
+     *          value is reported only when the callback returns NST_ACTUATION_OK.
+     * @param user_data Pointer passed to nst_device_set_power_knobs_with_query()
+     * @param device Registered locator of the knob's device; valid only during the call
+     * @param watts Receives the current power limit in watts; never NULL
+     * @return Outcome reported to the controller
+     */
+    typedef nst_actuation_status_t (*nst_power_knob_query_callback_t)(void *user_data, nst_device_locator_t const *device, float *watts);
+
+    /**
      * @enum nst_precision
      * @brief Reading precision types
      * @details Values mirror nst::Nst::Precision exactly.
@@ -691,6 +702,27 @@ extern "C"
      * @return NST_STATUS_OK on success; otherwise a status describing the failure
      */
     nst_status_t nst_device_set_power_knobs(nst_device_t *device, nst_knob_type_t type, nst_device_locator_t const *locators, size_t count, nst_power_knob_callback_t callback, void *user_data);
+
+    /**
+     * @brief Register the power knobs of one type on a device that the actuation channel may change
+     *        and query
+     * @details Behaves like nst_device_set_power_knobs() and also answers query requests. A knob
+     *          without a callback reports NST_ACTUATION_UNSUPPORTED for that kind of request, so
+     *          passing only query_callback registers read-only knobs. The same lifetime rules apply
+     *          to user_data for both callbacks.
+     * @param device Device returned by nst_add_device()
+     * @param type Knob type
+     * @param locators Array of count unique device locators, each with a non-NULL uuid; may be NULL
+     *                 when count is zero
+     * @param count Number of locators
+     * @param callback Called for each knob to set; may be NULL
+     * @param query_callback Called for each knob to read; may be NULL
+     * @param user_data Passed unchanged to both callbacks
+     * @return NST_STATUS_OK on success; NST_STATUS_INVALID_ARGUMENT when count is nonzero and both
+     *         callbacks are NULL; otherwise a status describing the failure
+     */
+    nst_status_t nst_device_set_power_knobs_with_query(nst_device_t *device, nst_knob_type_t type, nst_device_locator_t const *locators, size_t count, nst_power_knob_callback_t callback,
+        nst_power_knob_query_callback_t query_callback, void *user_data);
 
     /**
      * @brief Capture or overwrite a signed 16-bit value for a sensor in this snapshot

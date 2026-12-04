@@ -159,7 +159,8 @@ private:
     // Keep the buffer and upstream stable for the entire request callback, across all peer streams.
     void Receive(const NetworkPeer &peer, uint32_t iana_id, uint32_t payload_type_id, const uint8_t *data, uint16_t size)
     {
-        if(!_stream || iana_id != IANA_NVIDIA_ID || payload_type_id != PAYLOAD_TYPE_ACTUATION_REQUEST_V1 || !_onRequest)
+        const bool request = payload_type_id == PAYLOAD_TYPE_ACTUATION_REQUEST_V1 || payload_type_id == PAYLOAD_TYPE_QUERY_REQUEST_V1;
+        if(!_stream || iana_id != IANA_NVIDIA_ID || !request || !_onRequest)
         {
             Debug("QUIC output ignored a received payload of type " + std::to_string(iana_id) + "/" + std::to_string(payload_type_id));
             return;
@@ -167,11 +168,11 @@ private:
         std::scoped_lock callbacks(_callbackMutex);
         if(!Upstream(peer))
         {
-            Debug("QUIC output ignored an actuation request from a peer that is not the upstream");
+            Debug(std::string("QUIC output ignored ") + (payload_type_id == PAYLOAD_TYPE_QUERY_REQUEST_V1 ? "a query" : "an actuation") + " request from a peer that is not the upstream");
             return;
         }
         std::memcpy(_request.data(), data, size);
-        _onRequest(_request.data(), size);
+        _onRequest(payload_type_id, _request.data(), size);
     }
 
     void Debug(const std::string &message) const

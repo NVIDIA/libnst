@@ -1069,7 +1069,7 @@ inline nst::schemadb::v1::SchemaDatabase *GetMutableSizePrefixedSchemaDatabase(v
 }
 
 inline const char *SchemaDatabaseIdentifier() {
-  return "ZSDB";
+  return "NSDB";
 }
 
 inline bool SchemaDatabaseBufferHasIdentifier(const void *buf) {

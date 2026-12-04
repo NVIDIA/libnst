@@ -28,6 +28,8 @@ struct Fixture
 };
 
 uint64_t monotonic_ns();
+/// The packed DeviceURN device_id of a source, with the UUIDv8 variant at bits 7..6
+uint64_t source_device_id(uint32_t source);
 Fixture make_fixture(size_t sensors, uint32_t source);
 void update_fixture(Fixture &fixture, const Metadata &metadata);
 bool read_metadata(const uint8_t *data, size_t size, Metadata &metadata);

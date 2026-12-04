@@ -48,6 +48,12 @@ struct ActuationRequestBuilder;
 struct ActuationResponse;
 struct ActuationResponseBuilder;
 
+struct QueryRequest;
+struct QueryRequestBuilder;
+
+struct QueryResponse;
+struct QueryResponseBuilder;
+
 enum KnobType : uint16_t {
   KnobType_None = 0,
   KnobType_CPUPower = 1,
@@ -87,46 +93,46 @@ inline const char *EnumNameKnobType(KnobType e) {
   return EnumNamesKnobType()[index];
 }
 
-enum ActuationStatusCode : uint8_t {
-  ActuationStatusCode_Ok = 0,
-  ActuationStatusCode_Failed = 1,
-  ActuationStatusCode_InvalidValue = 2,
-  ActuationStatusCode_AuthError = 3,
-  ActuationStatusCode_NetworkError = 4,
-  ActuationStatusCode_KnobManifestChanged = 5,
-  ActuationStatusCode_Unsupported = 6,
-  ActuationStatusCode_InvalidKnob = 7,
-  ActuationStatusCode_InternalError = 100,
-  ActuationStatusCode_MIN = ActuationStatusCode_Ok,
-  ActuationStatusCode_MAX = ActuationStatusCode_InternalError
+enum StatusCode : uint8_t {
+  StatusCode_Ok = 0,
+  StatusCode_Failed = 1,
+  StatusCode_InvalidValue = 2,
+  StatusCode_AuthError = 3,
+  StatusCode_NetworkError = 4,
+  StatusCode_KnobManifestChanged = 5,
+  StatusCode_Unsupported = 6,
+  StatusCode_InvalidKnob = 7,
+  StatusCode_InternalError = 100,
+  StatusCode_MIN = StatusCode_Ok,
+  StatusCode_MAX = StatusCode_InternalError
 };
 
-inline const ActuationStatusCode (&EnumValuesActuationStatusCode())[9] {
-  static const ActuationStatusCode values[] = {
-    ActuationStatusCode_Ok,
-    ActuationStatusCode_Failed,
-    ActuationStatusCode_InvalidValue,
-    ActuationStatusCode_AuthError,
-    ActuationStatusCode_NetworkError,
-    ActuationStatusCode_KnobManifestChanged,
-    ActuationStatusCode_Unsupported,
-    ActuationStatusCode_InvalidKnob,
-    ActuationStatusCode_InternalError
+inline const StatusCode (&EnumValuesStatusCode())[9] {
+  static const StatusCode values[] = {
+    StatusCode_Ok,
+    StatusCode_Failed,
+    StatusCode_InvalidValue,
+    StatusCode_AuthError,
+    StatusCode_NetworkError,
+    StatusCode_KnobManifestChanged,
+    StatusCode_Unsupported,
+    StatusCode_InvalidKnob,
+    StatusCode_InternalError
   };
   return values;
 }
 
-inline const char *EnumNameActuationStatusCode(ActuationStatusCode e) {
+inline const char *EnumNameStatusCode(StatusCode e) {
   switch (e) {
-    case ActuationStatusCode_Ok: return "Ok";
-    case ActuationStatusCode_Failed: return "Failed";
-    case ActuationStatusCode_InvalidValue: return "InvalidValue";
-    case ActuationStatusCode_AuthError: return "AuthError";
-    case ActuationStatusCode_NetworkError: return "NetworkError";
-    case ActuationStatusCode_KnobManifestChanged: return "KnobManifestChanged";
-    case ActuationStatusCode_Unsupported: return "Unsupported";
-    case ActuationStatusCode_InvalidKnob: return "InvalidKnob";
-    case ActuationStatusCode_InternalError: return "InternalError";
+    case StatusCode_Ok: return "Ok";
+    case StatusCode_Failed: return "Failed";
+    case StatusCode_InvalidValue: return "InvalidValue";
+    case StatusCode_AuthError: return "AuthError";
+    case StatusCode_NetworkError: return "NetworkError";
+    case StatusCode_KnobManifestChanged: return "KnobManifestChanged";
+    case StatusCode_Unsupported: return "Unsupported";
+    case StatusCode_InvalidKnob: return "InvalidKnob";
+    case StatusCode_InternalError: return "InternalError";
     default: return "";
   }
 }
@@ -711,7 +717,8 @@ struct ActuationRequest FLATBUFFERS_FINAL_CLASS : private ::flatbuffers::Table {
   typedef ActuationRequestBuilder Builder;
   enum FlatBuffersVTableOffset FLATBUFFERS_VTABLE_UNDERLYING_TYPE {
     VT_REQUEST_ID = 4,
-    VT_KNOBS = 6
+    VT_KNOBS = 6,
+    VT_KNOBS_VERSION = 8
   };
   uint64_t request_id() const {
     return GetField<uint64_t>(VT_REQUEST_ID, 0);
@@ -725,6 +732,12 @@ struct ActuationRequest FLATBUFFERS_FINAL_CLASS : private ::flatbuffers::Table {
   ::flatbuffers::Vector<::flatbuffers::Offset<nst::actuation::v1::Knob>> *mutable_knobs() {
     return GetPointer<::flatbuffers::Vector<::flatbuffers::Offset<nst::actuation::v1::Knob>> *>(VT_KNOBS);
   }
+  const ::flatbuffers::String *knobs_version() const {
+    return GetPointer<const ::flatbuffers::String *>(VT_KNOBS_VERSION);
+  }
+  ::flatbuffers::String *mutable_knobs_version() {
+    return GetPointer<::flatbuffers::String *>(VT_KNOBS_VERSION);
+  }
   template <bool B = false>
   bool Verify(::flatbuffers::VerifierTemplate<B> &verifier) const {
     return VerifyTableStart(verifier) &&
@@ -732,6 +745,8 @@ struct ActuationRequest FLATBUFFERS_FINAL_CLASS : private ::flatbuffers::Table {
            VerifyOffset(verifier, VT_KNOBS) &&
            verifier.VerifyVector(knobs()) &&
            verifier.VerifyVectorOfTables(knobs()) &&
+           VerifyOffset(verifier, VT_KNOBS_VERSION) &&
+           verifier.VerifyString(knobs_version()) &&
            verifier.EndTable();
   }
 };
@@ -745,6 +760,9 @@ struct ActuationRequestBuilder {
   }
   void add_knobs(::flatbuffers::Offset<::flatbuffers::Vector<::flatbuffers::Offset<nst::actuation::v1::Knob>>> knobs) {
     fbb_.AddOffset(ActuationRequest::VT_KNOBS, knobs);
+  }
+  void add_knobs_version(::flatbuffers::Offset<::flatbuffers::String> knobs_version) {
+    fbb_.AddOffset(ActuationRequest::VT_KNOBS_VERSION, knobs_version);
   }
   explicit ActuationRequestBuilder(::flatbuffers::FlatBufferBuilder &_fbb)
         : fbb_(_fbb) {
@@ -760,9 +778,11 @@ struct ActuationRequestBuilder {
 inline ::flatbuffers::Offset<ActuationRequest> CreateActuationRequest(
     ::flatbuffers::FlatBufferBuilder &_fbb,
     uint64_t request_id = 0,
-    ::flatbuffers::Offset<::flatbuffers::Vector<::flatbuffers::Offset<nst::actuation::v1::Knob>>> knobs = 0) {
+    ::flatbuffers::Offset<::flatbuffers::Vector<::flatbuffers::Offset<nst::actuation::v1::Knob>>> knobs = 0,
+    ::flatbuffers::Offset<::flatbuffers::String> knobs_version = 0) {
   ActuationRequestBuilder builder_(_fbb);
   builder_.add_request_id(request_id);
+  builder_.add_knobs_version(knobs_version);
   builder_.add_knobs(knobs);
   return builder_.Finish();
 }
@@ -770,12 +790,15 @@ inline ::flatbuffers::Offset<ActuationRequest> CreateActuationRequest(
 inline ::flatbuffers::Offset<ActuationRequest> CreateActuationRequestDirect(
     ::flatbuffers::FlatBufferBuilder &_fbb,
     uint64_t request_id = 0,
-    const std::vector<::flatbuffers::Offset<nst::actuation::v1::Knob>> *knobs = nullptr) {
+    const std::vector<::flatbuffers::Offset<nst::actuation::v1::Knob>> *knobs = nullptr,
+    const char *knobs_version = nullptr) {
   auto knobs__ = knobs ? _fbb.CreateVector<::flatbuffers::Offset<nst::actuation::v1::Knob>>(*knobs) : 0;
+  auto knobs_version__ = knobs_version ? _fbb.CreateString(knobs_version) : 0;
   return nst::actuation::v1::CreateActuationRequest(
       _fbb,
       request_id,
-      knobs__);
+      knobs__,
+      knobs_version__);
 }
 
 struct ActuationResponse FLATBUFFERS_FINAL_CLASS : private ::flatbuffers::Table {
@@ -791,10 +814,10 @@ struct ActuationResponse FLATBUFFERS_FINAL_CLASS : private ::flatbuffers::Table 
   bool mutate_request_id(uint64_t _request_id = 0) {
     return SetField<uint64_t>(VT_REQUEST_ID, _request_id, 0);
   }
-  nst::actuation::v1::ActuationStatusCode status() const {
-    return static_cast<nst::actuation::v1::ActuationStatusCode>(GetField<uint8_t>(VT_STATUS, 0));
+  nst::actuation::v1::StatusCode status() const {
+    return static_cast<nst::actuation::v1::StatusCode>(GetField<uint8_t>(VT_STATUS, 0));
   }
-  bool mutate_status(nst::actuation::v1::ActuationStatusCode _status = static_cast<nst::actuation::v1::ActuationStatusCode>(0)) {
+  bool mutate_status(nst::actuation::v1::StatusCode _status = static_cast<nst::actuation::v1::StatusCode>(0)) {
     return SetField<uint8_t>(VT_STATUS, static_cast<uint8_t>(_status), 0);
   }
   const ::flatbuffers::Vector<uint8_t> *knob_statuses() const {
@@ -821,7 +844,7 @@ struct ActuationResponseBuilder {
   void add_request_id(uint64_t request_id) {
     fbb_.AddElement<uint64_t>(ActuationResponse::VT_REQUEST_ID, request_id, 0);
   }
-  void add_status(nst::actuation::v1::ActuationStatusCode status) {
+  void add_status(nst::actuation::v1::StatusCode status) {
     fbb_.AddElement<uint8_t>(ActuationResponse::VT_STATUS, static_cast<uint8_t>(status), 0);
   }
   void add_knob_statuses(::flatbuffers::Offset<::flatbuffers::Vector<uint8_t>> knob_statuses) {
@@ -841,7 +864,7 @@ struct ActuationResponseBuilder {
 inline ::flatbuffers::Offset<ActuationResponse> CreateActuationResponse(
     ::flatbuffers::FlatBufferBuilder &_fbb,
     uint64_t request_id = 0,
-    nst::actuation::v1::ActuationStatusCode status = nst::actuation::v1::ActuationStatusCode_Ok,
+    nst::actuation::v1::StatusCode status = nst::actuation::v1::StatusCode_Ok,
     ::flatbuffers::Offset<::flatbuffers::Vector<uint8_t>> knob_statuses = 0) {
   ActuationResponseBuilder builder_(_fbb);
   builder_.add_request_id(request_id);
@@ -853,12 +876,203 @@ inline ::flatbuffers::Offset<ActuationResponse> CreateActuationResponse(
 inline ::flatbuffers::Offset<ActuationResponse> CreateActuationResponseDirect(
     ::flatbuffers::FlatBufferBuilder &_fbb,
     uint64_t request_id = 0,
-    nst::actuation::v1::ActuationStatusCode status = nst::actuation::v1::ActuationStatusCode_Ok,
+    nst::actuation::v1::StatusCode status = nst::actuation::v1::StatusCode_Ok,
     const std::vector<uint8_t> *knob_statuses = nullptr) {
   auto knob_statuses__ = knob_statuses ? _fbb.CreateVector<uint8_t>(*knob_statuses) : 0;
   return nst::actuation::v1::CreateActuationResponse(
       _fbb,
       request_id,
+      status,
+      knob_statuses__);
+}
+
+struct QueryRequest FLATBUFFERS_FINAL_CLASS : private ::flatbuffers::Table {
+  typedef QueryRequestBuilder Builder;
+  enum FlatBuffersVTableOffset FLATBUFFERS_VTABLE_UNDERLYING_TYPE {
+    VT_REQUEST_ID = 4,
+    VT_REQUESTS = 6,
+    VT_KNOBS_VERSION = 8
+  };
+  uint64_t request_id() const {
+    return GetField<uint64_t>(VT_REQUEST_ID, 0);
+  }
+  bool mutate_request_id(uint64_t _request_id = 0) {
+    return SetField<uint64_t>(VT_REQUEST_ID, _request_id, 0);
+  }
+  const ::flatbuffers::Vector<::flatbuffers::Offset<nst::actuation::v1::KnobDescriptor>> *requests() const {
+    return GetPointer<const ::flatbuffers::Vector<::flatbuffers::Offset<nst::actuation::v1::KnobDescriptor>> *>(VT_REQUESTS);
+  }
+  ::flatbuffers::Vector<::flatbuffers::Offset<nst::actuation::v1::KnobDescriptor>> *mutable_requests() {
+    return GetPointer<::flatbuffers::Vector<::flatbuffers::Offset<nst::actuation::v1::KnobDescriptor>> *>(VT_REQUESTS);
+  }
+  const ::flatbuffers::String *knobs_version() const {
+    return GetPointer<const ::flatbuffers::String *>(VT_KNOBS_VERSION);
+  }
+  ::flatbuffers::String *mutable_knobs_version() {
+    return GetPointer<::flatbuffers::String *>(VT_KNOBS_VERSION);
+  }
+  template <bool B = false>
+  bool Verify(::flatbuffers::VerifierTemplate<B> &verifier) const {
+    return VerifyTableStart(verifier) &&
+           VerifyField<uint64_t>(verifier, VT_REQUEST_ID, 8) &&
+           VerifyOffset(verifier, VT_REQUESTS) &&
+           verifier.VerifyVector(requests()) &&
+           verifier.VerifyVectorOfTables(requests()) &&
+           VerifyOffset(verifier, VT_KNOBS_VERSION) &&
+           verifier.VerifyString(knobs_version()) &&
+           verifier.EndTable();
+  }
+};
+
+struct QueryRequestBuilder {
+  typedef QueryRequest Table;
+  ::flatbuffers::FlatBufferBuilder &fbb_;
+  ::flatbuffers::uoffset_t start_;
+  void add_request_id(uint64_t request_id) {
+    fbb_.AddElement<uint64_t>(QueryRequest::VT_REQUEST_ID, request_id, 0);
+  }
+  void add_requests(::flatbuffers::Offset<::flatbuffers::Vector<::flatbuffers::Offset<nst::actuation::v1::KnobDescriptor>>> requests) {
+    fbb_.AddOffset(QueryRequest::VT_REQUESTS, requests);
+  }
+  void add_knobs_version(::flatbuffers::Offset<::flatbuffers::String> knobs_version) {
+    fbb_.AddOffset(QueryRequest::VT_KNOBS_VERSION, knobs_version);
+  }
+  explicit QueryRequestBuilder(::flatbuffers::FlatBufferBuilder &_fbb)
+        : fbb_(_fbb) {
+    start_ = fbb_.StartTable();
+  }
+  ::flatbuffers::Offset<QueryRequest> Finish() {
+    const auto end = fbb_.EndTable(start_);
+    auto o = ::flatbuffers::Offset<QueryRequest>(end);
+    return o;
+  }
+};
+
+inline ::flatbuffers::Offset<QueryRequest> CreateQueryRequest(
+    ::flatbuffers::FlatBufferBuilder &_fbb,
+    uint64_t request_id = 0,
+    ::flatbuffers::Offset<::flatbuffers::Vector<::flatbuffers::Offset<nst::actuation::v1::KnobDescriptor>>> requests = 0,
+    ::flatbuffers::Offset<::flatbuffers::String> knobs_version = 0) {
+  QueryRequestBuilder builder_(_fbb);
+  builder_.add_request_id(request_id);
+  builder_.add_knobs_version(knobs_version);
+  builder_.add_requests(requests);
+  return builder_.Finish();
+}
+
+inline ::flatbuffers::Offset<QueryRequest> CreateQueryRequestDirect(
+    ::flatbuffers::FlatBufferBuilder &_fbb,
+    uint64_t request_id = 0,
+    const std::vector<::flatbuffers::Offset<nst::actuation::v1::KnobDescriptor>> *requests = nullptr,
+    const char *knobs_version = nullptr) {
+  auto requests__ = requests ? _fbb.CreateVector<::flatbuffers::Offset<nst::actuation::v1::KnobDescriptor>>(*requests) : 0;
+  auto knobs_version__ = knobs_version ? _fbb.CreateString(knobs_version) : 0;
+  return nst::actuation::v1::CreateQueryRequest(
+      _fbb,
+      request_id,
+      requests__,
+      knobs_version__);
+}
+
+struct QueryResponse FLATBUFFERS_FINAL_CLASS : private ::flatbuffers::Table {
+  typedef QueryResponseBuilder Builder;
+  enum FlatBuffersVTableOffset FLATBUFFERS_VTABLE_UNDERLYING_TYPE {
+    VT_REQUEST_ID = 4,
+    VT_RESPONSES = 6,
+    VT_STATUS = 8,
+    VT_KNOB_STATUSES = 10
+  };
+  uint64_t request_id() const {
+    return GetField<uint64_t>(VT_REQUEST_ID, 0);
+  }
+  bool mutate_request_id(uint64_t _request_id = 0) {
+    return SetField<uint64_t>(VT_REQUEST_ID, _request_id, 0);
+  }
+  const ::flatbuffers::Vector<::flatbuffers::Offset<nst::actuation::v1::Knob>> *responses() const {
+    return GetPointer<const ::flatbuffers::Vector<::flatbuffers::Offset<nst::actuation::v1::Knob>> *>(VT_RESPONSES);
+  }
+  ::flatbuffers::Vector<::flatbuffers::Offset<nst::actuation::v1::Knob>> *mutable_responses() {
+    return GetPointer<::flatbuffers::Vector<::flatbuffers::Offset<nst::actuation::v1::Knob>> *>(VT_RESPONSES);
+  }
+  nst::actuation::v1::StatusCode status() const {
+    return static_cast<nst::actuation::v1::StatusCode>(GetField<uint8_t>(VT_STATUS, 0));
+  }
+  bool mutate_status(nst::actuation::v1::StatusCode _status = static_cast<nst::actuation::v1::StatusCode>(0)) {
+    return SetField<uint8_t>(VT_STATUS, static_cast<uint8_t>(_status), 0);
+  }
+  const ::flatbuffers::Vector<uint8_t> *knob_statuses() const {
+    return GetPointer<const ::flatbuffers::Vector<uint8_t> *>(VT_KNOB_STATUSES);
+  }
+  ::flatbuffers::Vector<uint8_t> *mutable_knob_statuses() {
+    return GetPointer<::flatbuffers::Vector<uint8_t> *>(VT_KNOB_STATUSES);
+  }
+  template <bool B = false>
+  bool Verify(::flatbuffers::VerifierTemplate<B> &verifier) const {
+    return VerifyTableStart(verifier) &&
+           VerifyField<uint64_t>(verifier, VT_REQUEST_ID, 8) &&
+           VerifyOffset(verifier, VT_RESPONSES) &&
+           verifier.VerifyVector(responses()) &&
+           verifier.VerifyVectorOfTables(responses()) &&
+           VerifyField<uint8_t>(verifier, VT_STATUS, 1) &&
+           VerifyOffset(verifier, VT_KNOB_STATUSES) &&
+           verifier.VerifyVector(knob_statuses()) &&
+           verifier.EndTable();
+  }
+};
+
+struct QueryResponseBuilder {
+  typedef QueryResponse Table;
+  ::flatbuffers::FlatBufferBuilder &fbb_;
+  ::flatbuffers::uoffset_t start_;
+  void add_request_id(uint64_t request_id) {
+    fbb_.AddElement<uint64_t>(QueryResponse::VT_REQUEST_ID, request_id, 0);
+  }
+  void add_responses(::flatbuffers::Offset<::flatbuffers::Vector<::flatbuffers::Offset<nst::actuation::v1::Knob>>> responses) {
+    fbb_.AddOffset(QueryResponse::VT_RESPONSES, responses);
+  }
+  void add_status(nst::actuation::v1::StatusCode status) {
+    fbb_.AddElement<uint8_t>(QueryResponse::VT_STATUS, static_cast<uint8_t>(status), 0);
+  }
+  void add_knob_statuses(::flatbuffers::Offset<::flatbuffers::Vector<uint8_t>> knob_statuses) {
+    fbb_.AddOffset(QueryResponse::VT_KNOB_STATUSES, knob_statuses);
+  }
+  explicit QueryResponseBuilder(::flatbuffers::FlatBufferBuilder &_fbb)
+        : fbb_(_fbb) {
+    start_ = fbb_.StartTable();
+  }
+  ::flatbuffers::Offset<QueryResponse> Finish() {
+    const auto end = fbb_.EndTable(start_);
+    auto o = ::flatbuffers::Offset<QueryResponse>(end);
+    return o;
+  }
+};
+
+inline ::flatbuffers::Offset<QueryResponse> CreateQueryResponse(
+    ::flatbuffers::FlatBufferBuilder &_fbb,
+    uint64_t request_id = 0,
+    ::flatbuffers::Offset<::flatbuffers::Vector<::flatbuffers::Offset<nst::actuation::v1::Knob>>> responses = 0,
+    nst::actuation::v1::StatusCode status = nst::actuation::v1::StatusCode_Ok,
+    ::flatbuffers::Offset<::flatbuffers::Vector<uint8_t>> knob_statuses = 0) {
+  QueryResponseBuilder builder_(_fbb);
+  builder_.add_request_id(request_id);
+  builder_.add_knob_statuses(knob_statuses);
+  builder_.add_responses(responses);
+  builder_.add_status(status);
+  return builder_.Finish();
+}
+
+inline ::flatbuffers::Offset<QueryResponse> CreateQueryResponseDirect(
+    ::flatbuffers::FlatBufferBuilder &_fbb,
+    uint64_t request_id = 0,
+    const std::vector<::flatbuffers::Offset<nst::actuation::v1::Knob>> *responses = nullptr,
+    nst::actuation::v1::StatusCode status = nst::actuation::v1::StatusCode_Ok,
+    const std::vector<uint8_t> *knob_statuses = nullptr) {
+  auto responses__ = responses ? _fbb.CreateVector<::flatbuffers::Offset<nst::actuation::v1::Knob>>(*responses) : 0;
+  auto knob_statuses__ = knob_statuses ? _fbb.CreateVector<uint8_t>(*knob_statuses) : 0;
+  return nst::actuation::v1::CreateQueryResponse(
+      _fbb,
+      request_id,
+      responses__,
       status,
       knob_statuses__);
 }

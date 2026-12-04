@@ -140,8 +140,14 @@ void DeviceP::ReleaseSnapshot(Snapshot *snapshot)
 
 void DeviceP::SetPowerKnobs(KnobType type, std::vector<DeviceLocator> devices, PowerKnobCallback callback)
 {
+    SetPowerKnobs(type, std::move(devices), std::move(callback), nullptr);
+}
+
+
+void DeviceP::SetPowerKnobs(KnobType type, std::vector<DeviceLocator> devices, PowerKnobCallback callback, PowerKnobQueryCallback query)
+{
     // Outside _state_mutex: replacing the actuation transport joins a thread whose callbacks may add telemetry
-    _nst->_actuation.SetPowerKnobs(_urn, type, std::move(devices), std::move(callback));
+    _nst->_actuation.SetPowerKnobs(_urn, type, std::move(devices), std::move(callback), std::move(query));
 }
 
 

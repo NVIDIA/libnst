@@ -963,7 +963,7 @@ TEST_CASE("Gateway - aggregation preserves float64 values and acquisition timest
     CHECK(std::memcmp(decoded->device_uuidv8(), &urn, sizeof(urn)) == 0);
     const auto *decoded_reading = decoded->readings()->Get(0);
     CHECK(decoded_reading->sensor_id() == -42);
-    const auto *values = decoded_reading->instance_as_InstanceReadingsArrayFloat64()->items()->Get(0);
+    const auto *values = decoded_reading->instances_as_InstanceReadingsArrayFloat64()->items()->Get(0);
     CHECK(values->start_ms() == 1234567890123);
     CHECK(values->time_offsets()->Get(2) == 10);
     CHECK(values->values()->Get(0) == 1.25);

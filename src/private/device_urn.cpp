@@ -14,7 +14,8 @@ DeviceURN make_device_urn(uint32_t iana_id, uint32_t schema_id, uint64_t device_
     if(device_id & 0xC000000000000000ULL)
         throw_error("device_id exceeds 62 bits");
 
-    return DeviceURN{ iana_id, ((schema_id >> 12U) << 16U) | 0x00008000U | (schema_id & 0x00000FFFU), 0x8000000000000000ULL | device_id };
+    // The little-endian wire bytes form a UUIDv8: version 1000b lands in byte 6 and variant 10b in byte 8
+    return DeviceURN{ iana_id, ((schema_id >> 20U) << 24U) | 0x00800000U | (schema_id & 0x000FFFFFU), ((device_id >> 6U) << 8U) | 0x80U | (device_id & 0x3FU) };
 }
 
 } // namespace nst
