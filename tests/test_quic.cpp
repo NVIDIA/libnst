@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <arpa/inet.h>
 #include <array>
+#include <atomic>
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/generators/catch_generators.hpp>
 #include <catch2/matchers/catch_matchers_string.hpp>
@@ -651,8 +652,13 @@ TEST_CASE("QUIC worker contains a throwing failure notification", "[quic][networ
     std::condition_variable condition;
     std::exception_ptr failure;
     int notifications = 0;
+    std::atomic<bool> fail_log = true;
     NetworkHandlers handlers;
-    handlers.log = [](const std::string &) { throw std::runtime_error("log failed"); };
+    handlers.log = [&](const std::string &)
+    {
+        if(fail_log.exchange(false))
+            throw std::runtime_error("log failed");
+    };
     handlers.failure = [&](std::exception_ptr error)
     {
         {

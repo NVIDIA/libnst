@@ -18,16 +18,18 @@ expects from, or promises to, the OpenBMC services.
 
 | term | meaning in this file |
 | --- | --- |
-| settle | Wait for the bus to be quiet before acting. A `PropertiesChanged` applied in place and a usable `GetAll` reply each re-arm a 300 ms one-shot timer (`Daemon::kSettleUsec`, `main.cpp:49`); a signal that triggers a new `GetAll` does not. The apply runs once when the timer fires (`schedule_apply`, `on_settle`). The BMC's Redfish layer (bmcweb) writes one Redfish PATCH as several property writes; settling makes them one apply. |
-| wedge | A daemon that is alive but never acts again, ignoring SIGTERM until systemd's SIGKILL. The cause this daemon guards against: a worker thread constructed before the condition variable it waits on (`gateway_runner.hpp:185-190`). |
+| settle | Wait for the bus to be quiet before acting. A `PropertiesChanged` applied in place and a usable `GetAll` reply each re-arm a 300 ms one-shot timer (`Daemon::kSettleUsec`, `main.cpp`); a signal that triggers a new `GetAll` does not. The apply runs once when the timer fires (`schedule_apply`, `on_settle`). The BMC's Redfish layer (bmcweb) writes one Redfish PATCH as several property writes; settling makes them one apply. |
+| wedge | A daemon that is alive but never acts again, ignoring SIGTERM until systemd's SIGKILL. The cause this daemon guards against: a worker thread constructed before the condition variable it waits on (the `_worker` member of `GatewayRunner`, `gateway_runner.hpp`). |
 | eventfd | The one-way wake-up from the runner's worker to the loop thread. The worker writes `1` after every state change (`GatewayRunner::signal_host`); the loop reads it (`on_wake` in `main.cpp`) and publishes a snapshot. |
 | runner state | The runner's internal lifecycle names `Stopped`, `Starting`, `Ready`, `Degraded` (`runner/desired_state.hpp`). They appear in the journal and in the systemd `STATUS=` line, never on D-Bus; the bus shows the participant vocabulary, see "The participant interface". |
 | ThreadSanitizer (TSan) | The compiler's data-race detector (`-fsanitize=thread`). The runner suite runs under it in a second build directory; see "Running natively". |
 | one endpoint | The design rule that the TCP actuation ingress uses the telemetry ingress address and port number; there is no second address. See "One endpoint". |
 | independent switches | The design rule that `Enabled` and `ActuationEnabled` are independent: the instance runs when either is true, and with telemetry off it carries actuation only. |
 | QUIC stream only | The design rule that this gateway has one egress, the QUIC stream (TLS 1.3 to the operator's CA): the BMC sits on the customer network, reachable by other systems, and a UDP egress would carry device telemetry unauthenticated and unencrypted; the QUIC datagram mode is not offered either. |
-| PDI | phosphor-dbus-interfaces, the OpenBMC repository of D-Bus interface definitions. The settings interface `xyz.openbmc_project.Telemetry.Nst` is one of them, and so is the participant interface `com.nvidia.Telemetry.Nst.Participant` the daemon publishes; this README defines what the daemon reads and publishes under "Contracts with the BMC". |
+| PDI | phosphor-dbus-interfaces, the OpenBMC repository of D-Bus interface definitions. `contract.json` names it as the source of the participant interface `com.nvidia.Telemetry.Nst.Participant` the daemon publishes. The definitions of that interface and of the three settings interfaces (`<settings_interface>.Telemetry`, `.Actuation`, `.Ingress`) are not in this repository; a platform provides them in its own interface repository. The daemon needs no bindings: it uses the names. This README defines what the daemon reads and publishes under "Contracts with the BMC". |
 | NST specification | Release 1.5; sections 5.1, 9.5 and 19 define the one endpoint, section 15.1 the settings property names. |
+| Manager | A management controller that hosts NST settings objects (the Redfish term). The BMC that runs this gateway is one, and the only one that hosts the ingress object. |
+| satellite controller | A second management controller behind the BMC, reached over the BMC's internal interface; its producers send to this gateway. A platform without one can ignore the term. |
 
 ## How the pieces connect
 
@@ -82,7 +84,8 @@ file" are the normative lists.
   one object per NST channel under the root path `settings_path`
   (`/xyz/openbmc_project/telemetry/nst`) with interfaces named after the
   root interface `settings_interface` (`xyz.openbmc_project.Telemetry.Nst`
-  by contract default, `com.nvidia.Telemetry.Nst` on the NVIDIA images):
+  by contract default; `com.nvidia.Telemetry.Nst` on the NVIDIA images, which
+  is NVIDIA's value and not a requirement):
   `<root>/telemetry` with `<interface>.Telemetry` and `<root>/actuation`
   with `<interface>.Actuation` on every Manager, `<root>/ingress` with
   `<interface>.Ingress` on the BMC that hosts the gateway. The root path
@@ -99,7 +102,7 @@ file" are the normative lists.
   | telemetry | `Address` | `s` | collector host (IPv4, IPv6 or DNS name); empty while a switch is on = `Failed`, Reason `InvalidConfiguration` (journal: "no collector endpoint configured"); a value that is not a host name or IP address reads the same |
   | telemetry | `Port` | `q` | collector port; 0 = 9095 |
   | telemetry | `Transport` | `s` | enum `<interface>.Telemetry.Transport.{UDP,QUICStream,QUICDatagram}` (the daemon reads the tail after the last dot); `QUICStream` is the only egress this gateway implements, the other values read `Failed`, Reason `TransportNotAllowed`, the named transport in the journal |
-  | actuation | `Enabled` | `b` | open the TCP actuation ingress on the telemetry ingress address and port; nothing else of the actuation object is read (its `Address` and `Port` are the producers' destination, which on the BMC is this gateway's ingress) |
+  | actuation | `Enabled` | `b` | open the TCP actuation ingress on the telemetry ingress address and port; nothing else of the actuation object is read (its `Address` and `Port` are not read by the daemon; on NVIDIA's images they hold the collector-side actuation endpoint on the BMC that hosts the gateway, and the gateway's ingress on the other controllers) |
   | ingress | `Address`, `Port` | `s`, `q` | the bind of both ingresses; a non-empty `Address` wins over `gateway.conf` `udp_bind`, a non-zero `Port` over `udp_port`; the journal names the source that won (`ingress <address>:<port> from ...`); an `Address` that is not a host name or IP address reads `Failed`, Reason `InvalidConfiguration` while a switch is on |
 
   The BMC's Redfish layer maps the Redfish `TelemetryEndpoint` URI onto
@@ -109,7 +112,8 @@ file" are the normative lists.
 - **What the platform provides.** An OpenBMC platform supplies four things:
   the interface definitions `<interface>.Telemetry`, `<interface>.Actuation`
   and `<interface>.Ingress` in its phosphor-dbus-interfaces (with the
-  `Transport` and `Protocol` enums); settings-manager objects at the paths
+  `Transport` and `Protocol` enums; they are not shipped in this
+  repository); settings-manager objects at the paths
   above that implement them, carry defaults (both switches false, `Address`
   empty) and persist every write across reboots; a Redfish layer that
   writes the objects (one `Set` per property) and maps the Redfish
@@ -194,12 +198,13 @@ Two cases, as the code behaves today (`runner/gateway_runner.cpp`,
 ### What the daemon owns on the bus
 
 - **Bus name and object.** `xyz.openbmc_project.Telemetry.NstGateway`
-  (placeholder, see "Open asks") at
+  (placeholder, see "Open items in the library and the contract") at
   `/xyz/openbmc_project/telemetry/nst_gateway`; both are configuration
   keys. The object carries one interface of the daemon's own, the common
   participant interface `com.nvidia.Telemetry.Nst.Participant` of
   phosphor-dbus-interfaces, and nothing else; the interface name is fixed,
-  not a key. The name is requested asynchronously, after the interface is
+  not a key, and carries NVIDIA's `com.nvidia` root on every platform. The
+  bus name is requested asynchronously, after the interface is
   registered; a refusal ends the daemon with exit 1.
 - **Bus policy.** `data/xyz.openbmc_project.Telemetry.NstGateway.conf`,
   installed under `dbus-1/system.d`, grants ownership of the default name to
@@ -237,12 +242,15 @@ exit but `systemctl stop` is a restart. The unit orders itself
 `After=network.target dbus.service xyz.openbmc_project.Settings.service
 phosphor-certificate-manager@nvidiaTlsClientTrust.service
 phosphor-certificate-manager@nvidiaNstClient.service` and
-`Wants=xyz.openbmc_project.Settings.service`; that ordering is a
+`Wants=xyz.openbmc_project.Settings.service`. The two
+`phosphor-certificate-manager@nvidia...` units are NVIDIA's certificate
+stores; another platform names its own units there (see "systemd unit: what
+to change"). That ordering is a
 convenience, not a requirement: the daemon reads the settings objects
 whenever the settings service appears on the bus (`NameOwnerChanged`) and
 stays `Stopped`, Reason `SettingsNotRead`, without `READY=1` until it has.
-The client store's unit creates the directory the client certificate
-watch needs (see "Client certificate"). Details under "systemd".
+On NVIDIA's images the client store's unit creates the directory the client
+certificate watch needs (see "Client certificate"). Details under "systemd".
 
 ### The configuration file
 
@@ -293,32 +301,314 @@ authority the gateway does not start (`Failed`, Reason
   on this gateway; QUICStream only"). Outbound only; the collector never
   connects to the BMC.
 
-## What must be in place before the daemon starts
+## What the daemon needs from your BMC
 
-One row per start-up dependency: who provides it, what the daemon does when
-it is missing, and the journal line to look for. Three outcomes exist: the
-daemon exits 1 with a line naming the problem (systemd restarts it every
-2 s, `Restart=always`, until the problem is fixed); it stays `Stopped`
-with Reason `SettingsNotRead`, without `READY=1`, and waits; or it comes up
-retrying by itself: `Failed`, Reason `IngressUnavailable` while the ingress
-cannot be bound, `Failed`, Reason `InvalidConfiguration` for any other
-create, configure or start refusal, the detail in the journal; the retry
-clears both to `Running`. A missing collector is not a start dependency.
+This section is the checklist for a BMC that is not an NVIDIA image. It lists
+every service and resource the daemon uses at run time, what each must
+provide, and what the daemon does without it. A missing collector is not a
+start dependency.
 
-| dependency | provided by | when missing or wrong | journal line |
+Three outcomes exist when something is missing:
+
+- The daemon **exits 1** with a journal line naming the problem. With the
+  shipped unit (`Restart=always`, `RestartSec=2`) systemd restarts it every
+  2 s until the problem is fixed.
+- The daemon **waits**: `State` `Stopped`, `Reason` `SettingsNotRead`, no
+  `READY=1`. With `TimeoutStartSec=60` systemd restarts it after 60 s.
+- The daemon **runs and retries by itself**: `State` `Failed` with a `Reason`,
+  the detail in the journal. The retry starts at 2 s and doubles to 30 s.
+  A `Failed` state that comes from the settings themselves (no collector
+  address, a transport that is not allowed) or from a certificate store that
+  is not named or holds no certificate does not clear on the timer: it
+  clears when the settings or the store change.
+
+The daemon addresses every service by the bus name and path in
+`gateway.conf`. It does not use the object mapper.
+
+### Services and resources
+
+| service or resource | what it must provide | required | without it |
 | --- | --- | --- | --- |
-| `/etc/nst/gateway.conf` (or the path given as argument): a readable regular file with known keys and valid values | the platform package | absent (`ENOENT`) means defaults (`load_config_file`, `inputs/config_file.cpp:209-210`); anything else unusable (unknown or duplicate key, bad value, unreadable, not a regular file, over 1 MiB) exits 1 before the bus is opened (`main.cpp:404`); the retired key `dbus_interface` is accepted and ignored with a warning | `config /etc/nst/gateway.conf: line N: unknown key 'quic_mode'` and the like; `config: key 'dbus_interface' is retired since contract 2.0 and ignored`; see the upgrade note under "Configuration file" |
-| the files `gateway.conf` names: `client_cert_file`, `client_key_file` | the platform (on NVIDIA BMCs the certificate manager's NST client store) | no certificate file means no client certificate: the gateway connects with server authentication only. Any other file goes to the library, which loads it when the instance is configured and started, so a file it cannot use is a start failure: `Failed`, Reason `InvalidConfiguration`, retried every 2 s doubling to 30 s, on the next settings change and on the next change of the file (`gateway_runner.cpp:398`, `:410`); `Running` once a retry finds the file usable. See "Client certificate" | `no client certificate at <path>: server authentication only`; `client certificate: ...`; `configure failed: set_quic_tls: ...` or `start: ...` with the library's detail |
-| the Truststore (`truststore_busname` at `truststore_path`, an ObjectManager with `xyz.openbmc_project.Certs.Certificate` objects) | the certificate manager | read when a QUIC instance is to start and again on every certificate install, delete or replace. A failed read (service absent or restarting, no ObjectManager, D-Bus error or timeout) never stops a running gateway: it keeps its last trust bundle and stays `Running`. With no trust set yet (first start, a start after the settings stopped it, or after a read found no certificate authority) the gateway does not start and the reason names the unavailable Truststore. Every failed read is retried with the backoff (2 s doubling to 30 s, then every 30 s, no limit), also while `Running`, and again when the service appears (`NameOwnerChanged`); see "Trust" | with a trust set: `Truststore ... unavailable: ...; keeping the trust bundle ...`; without one: `not started: Truststore ... unavailable: ...` |
-| `bundle_dir` / `RuntimeDirectory=nst` | the unit | the trust bundle is written there; unusable is `Failed`, Reason `InvalidConfiguration`, the reason in the journal, retried (see "Trust") | `not started: trust bundle: bundle_dir ...` |
-| `libnst_gateway` and the MsQuic and OpenSSL it links | the image | the dynamic loader fails before `main`, exit 127, systemd restarts | `error while loading shared libraries: libnst_gateway.so...` (from the loader, not the daemon) |
-| the system bus | dbus-daemon | exits 1 (`main.cpp:431`); a connection lost later also exits 1 (`on_disconnected`) | `cannot connect to the system bus: ...`; later `bus connection lost; exiting for systemd to restart the unit` |
-| the bus policy granting the daemon its name (`data/xyz.openbmc_project.Telemetry.NstGateway.conf`, or one for an overridden `dbus_busname`) | the platform package | the bus refuses the name: exits 1 without ever sending `READY=1` (`BusName::on_name_reply`, `main.cpp`); a non-default name is warned about at start | `request_name <busname>: ...` with the bus's reason; `dbus_busname '...' differs from the contract default ...` |
-| the settings service owning its bus name, with the object and the five properties | the platform's settings manager | stays `Stopped`, Reason `SettingsNotRead`, sends no `READY=1`, re-reads on the retry timer (2 s doubling to 30 s) and at once when the service gains its name (`NameOwnerChanged`, `main.cpp:299`); with `TimeoutStartSec=60` a service that never appears makes the start time out and restart. An object without the five properties reads as "both switches off": `Stopped`, Reason `Disabled`, `READY=1` sent | `startup: GetAll requested` (debug), then `settings object unavailable: GetAll on /xyz/openbmc_project/telemetry/nst: ...; not configured yet` (warning), `settings service appeared: GetAll requested` (debug) |
-| the ingress address (`udp_bind`) present on an interface and `udp_port` free (UDP, and TCP when `ActuationEnabled`) | the platform's network configuration | the library's bind fails when the instance starts: `Failed`, Reason `IngressUnavailable`, `Connected` false (the only start failure the participant reports as its own; `ingress_unavailable`, `outputs/participant_iface.cpp`), retried every 2 s doubling to 30 s and on the next settings change (`gateway_runner.cpp:410`); the Reason clears by itself when the retry binds the port | `start: failed to bind UDP <address>: ...` or `start: failed to bind TCP <address>: ...` (the library's `socket.cpp` text with the errno text, e.g. `Address already in use`, `Cannot assign requested address`) |
-| the collector at `Address:Port` | the operator | not a start dependency: `Running`, `Connected` false until it answers, the library connects in the background and retries 100 ms doubling to 5 s (see "When the collector is not there") | `library: ... failed ...; retrying` (info) |
-| `NOTIFY_SOCKET` and `WATCHDOG_USEC` | systemd (`Type=notify`, `WatchdogSec=30`) | outside systemd `sd_notify` is a no-op and `sd_watchdog_enabled` returns 0: no watchdog timer and no stall check (`outputs/systemd_notify.cpp:20-25`, `main.cpp:515`); the daemon runs the same otherwise, which is how the native tests run it with a private notify socket | none |
-| the unit's `After=`/`Wants=` lines | the unit | conveniences for ordering; the daemon waits for the settings service and for the Truststore itself (rows above: `NameOwnerChanged` and the retry timer), so a late or missing certificate manager needs no restart, but until the Truststore answers QUIC egress has no certificate authority and is `Failed`, Reason `InvalidConfiguration`; the directory of `client_cert_file` must exist when the daemon starts, or the client certificate is not watched | `client certificate watch on <dir>: ...; a change applies at the next settings change or daemon start` |
+| D-Bus system bus | A bus connection. | yes | Exit 1. A connection lost later also exits 1; there is no reconnect. |
+| Bus policy for the daemon's name | A policy file under `dbus-1/system.d` that lets root own `dbus_busname` and lets clients send to it. The installed file `xyz.openbmc_project.Telemetry.NstGateway.conf` covers the default name only. | yes | The bus refuses the name: exit 1, no `READY=1`. |
+| Settings service | Owns `settings_busname`. Hosts the telemetry and actuation objects, and optionally the ingress object (see "The settings objects the platform hosts"). Answers `org.freedesktop.DBus.Properties.GetAll` on each. Emits `PropertiesChanged` on every write. | yes | The daemon waits (`Stopped`, `SettingsNotRead`), re-reads on the retry timer and at once when the service appears on the bus. |
+| Certificate store for the collector CA | Owns `truststore_busname`. Answers `org.freedesktop.DBus.ObjectManager.GetManagedObjects` at `truststore_path`. Each CA is an object below that path with interface `xyz.openbmc_project.Certs.Certificate` and property `CertificateString` (`s`, PEM). | yes, to run | `Failed`, `InvalidConfiguration`. The journal says which case: no Truststore configured, Truststore unavailable, or no certificate in it (see "The certificate store the platform names"). |
+| Client certificate files | Two PEM files named by `client_cert_file` and `client_key_file` (one file may hold both). | no | No keys set, or no certificate file: server authentication only. |
+| systemd | `Type=notify`, a watchdog, `RuntimeDirectory=nst`. | no | Without a notify socket the notifications are no-ops and there is no watchdog timer and no stall check. The daemon runs the same otherwise; the native tests run it that way. |
+| `gateway.conf` | The platform constants (see "Configuration file"). The build does **not** install this file; it installs `gateway.conf.example` in the documentation directory (see "Build"). | no | Defaults apply. With the defaults no certificate store is named, so an enabled gateway is `Failed`, `InvalidConfiguration`. A file that is there and unusable is exit 1. |
+| `bundle_dir` (default `/run/nst`) | A directory the daemon can write. The daemon creates it when its parent exists; under the shipped unit `RuntimeDirectory=nst` provides it. | yes, to run | `Failed`, `InvalidConfiguration`, retried. |
+| Shared libraries | `libsystemd` 246 or newer; `libnst_gateway` and the MsQuic and OpenSSL it links. | yes | The dynamic loader fails before `main`. |
+| Ingress address and port | The address on an interface, the port free, for UDP (telemetry) and TCP (actuation). | yes, to run | `Failed`, `IngressUnavailable`. Retried; clears by itself when the bind succeeds. |
+| Collector | Reachable over QUIC (UDP) at the configured address and port, with a certificate that chains to a CA in the store. | no | `Running`, `Connected` false. The library retries in the background (see "When the collector is not there"). |
+
+The daemon also relies on components it never calls. They are yours to
+provide:
+
+- **A Redfish service** (or another management interface) that writes the
+  settings objects and reads the daemon's participant object for status (see
+  "Redfish" below).
+- **Persistence and defaults** for the settings objects. The daemon keeps no
+  configuration of its own. It applies whatever the settings service returns.
+- **A way to install CA certificates** into the certificate store, and, for
+  mutual TLS, a way to install the client certificate file.
+- **Producers** that send NST telemetry over UDP to the ingress address and
+  port, and connect over TCP to the same address and port for actuation.
+
+### What is not in this repository
+
+You define these on your platform. This repository gives the names and types
+only, in `contract.json` and in the tables of this file.
+
+- **The D-Bus interface definitions** for the three settings interfaces
+  (`<settings_interface>.Telemetry`, `.Actuation`, `.Ingress`) and for the
+  participant interface `com.nvidia.Telemetry.Nst.Participant`. The daemon
+  needs no generated bindings: it reads and registers the interfaces by name.
+  A settings service or a Redfish service that is built from interface
+  definitions needs them in the platform's own interface repository.
+- **The settings objects and their defaults.** No settings-manager
+  configuration is shipped.
+- **The Redfish resource and its mapping** onto the settings objects and the
+  participant object.
+- **A recipe that builds this daemon.** The repository's recipe builds the
+  library only (see "Build", "Packaging for an OpenBMC image").
+
+### The settings objects the platform hosts
+
+Any service works that owns the bus name, answers `GetAll` and emits
+`PropertiesChanged`. The daemon has no dependency on a particular settings
+manager.
+
+The object paths and interface names are built from two `gateway.conf` keys:
+
+| object | path | interface | must exist |
+| --- | --- | --- | --- |
+| telemetry | `<settings_path>/telemetry` | `<settings_interface>.Telemetry` | yes |
+| actuation | `<settings_path>/actuation` | `<settings_interface>.Actuation` | yes |
+| ingress | `<settings_path>/ingress` | `<settings_interface>.Ingress` | no |
+
+`settings_path` defaults to `/xyz/openbmc_project/telemetry/nst` and
+`settings_interface` to `xyz.openbmc_project.Telemetry.Nst`. NVIDIA's images
+set `settings_interface = com.nvidia.Telemetry.Nst`; that root is NVIDIA's
+value, not a requirement. Choose your own root and set both keys to match
+your settings service; the three suffixes are fixed.
+
+A missing telemetry or actuation object is a failed read: the daemon waits
+and retries. A missing ingress object is normal: the ingress then comes from
+`gateway.conf`.
+
+The properties the daemon reads. Every one may be absent; the last column is
+what the daemon then assumes. A property with another name, or with another
+type, is skipped without an error. The full list, with the properties the
+daemon does not read, is the generated table under "Settings handling".
+
+| object | property | type | allowed values | when absent |
+| --- | --- | --- | --- | --- |
+| telemetry | `Enabled` | `b` | true, false | false |
+| telemetry | `Address` | `s` | IPv4 address, IPv6 address (with or without brackets), or host name | empty: `Failed`, `InvalidConfiguration` while a switch is on |
+| telemetry | `Port` | `q` | 0 means 9095 | 9095 |
+| telemetry | `Transport` | `s` | An enumeration string. The daemon reads the text after the last dot; it must be `QUICStream`. | read as `UDP`: `Failed`, `TransportNotAllowed` while a switch is on and `Address` is set |
+| actuation | `Enabled` | `b` | true, false | false |
+| ingress | `Address` | `s` | as the telemetry `Address` | empty: `udp_bind` from `gateway.conf` |
+| ingress | `Port` | `q` | 0 means `udp_port` | `udp_port` from `gateway.conf` |
+
+The gateway runs when either `Enabled` is true. With both false it is
+`Stopped`, `Disabled`.
+
+With both `Enabled` false as the stored default, the daemon starts, reads the
+objects, reports `Stopped`, `Disabled` and sends `READY=1`. The other
+defaults are the platform's choice; the code requires none.
+
+Your settings service must emit `PropertiesChanged` with the new value on
+each write. The daemon follows changes through that signal. It reads the
+objects again only at start, after a failed read, when a signal invalidates a
+property without carrying its value, and when the service restarts.
+
+The daemon must be allowed to call `GetAll` on your settings service and to
+receive its signals. A call the bus denies arrives as an error reply and is
+handled as a failed read.
+
+### The certificate store the platform names
+
+The collector's CA certificates come from one D-Bus service. There is no CA
+file key and no fallback to the system roots.
+
+Set both keys in `gateway.conf`; neither has a default:
+
+```ini
+truststore_busname = <bus name of your certificate store>
+truststore_path = <object path of the store>
+```
+
+On NVIDIA's images these name the certificate manager instance
+`nvidiaTlsClientTrust`. That name is NVIDIA's. On your image, name the store
+that holds the collector's CAs.
+
+What the service must do:
+
+- Answer `GetManagedObjects` on the object at `truststore_path` itself.
+- Return each CA as an object **below** `truststore_path` with interface
+  `xyz.openbmc_project.Certs.Certificate` and a non-empty `CertificateString`.
+  Objects without that interface are skipped.
+- Emit `InterfacesAdded` and `InterfacesRemoved` when a certificate is
+  installed or deleted, and `PropertiesChanged` on the certificate interface
+  when one is replaced. The daemon then rebuilds its trust bundle. Without
+  these signals a change is picked up only at the next apply (a settings
+  change, a retry or a restart).
+
+Whether a given certificate manager publishes its objects in this shape was
+not checked here; `tests/integration/fake_truststore.py` shows the shape the
+daemon reads. What the daemon does in each case is under "Trust".
+
+### The client certificate files
+
+Optional. The collector decides whether it asks for one.
+
+```ini
+client_cert_file = <path to the certificate, PEM>
+client_key_file = <path to its private key, PEM>
+```
+
+Both keys may name the same file when it holds the certificate and the key.
+On NVIDIA's images both name the file of the certificate manager instance
+`nvidiaNstClient`; that name is NVIDIA's. On your image, name the files your
+own tooling writes. The daemon only reads them. The cases are under "Client
+certificate".
+
+The directory of each file must exist when the daemon starts, or the files
+are not watched and a change applies only at the next settings change or
+restart.
+
+The shipped unit sets `ProtectHome=yes` and `PrivateTmp=yes`. By systemd's
+description of these options the daemon then cannot see files under `/home`,
+`/root` or the system `/tmp`; this was not tested here. Keep the files
+elsewhere, or change the unit.
+
+### systemd unit: what to change
+
+The unit template is `data/nst-gateway-openbmc.service.in`. The build installs
+the unit; it does not enable it.
+
+Lines to review on your image:
+
+| unit line | what it names | on your image |
+| --- | --- | --- |
+| `After=` and `Wants=` `xyz.openbmc_project.Settings.service` | the unit expected to provide the default `settings_busname` | The unit of the service that owns your `settings_busname`. |
+| `After=` `phosphor-certificate-manager@nvidiaTlsClientTrust.service` | NVIDIA's certificate store for the collector CA | The unit of your certificate store, or remove it. |
+| `After=` `phosphor-certificate-manager@nvidiaNstClient.service` | NVIDIA's client certificate store | The unit that provides the directory of `client_cert_file`, or remove it. With or without this line, that directory must exist when the daemon starts, or the files are not watched (see "The client certificate files"). |
+| `RuntimeDirectory=nst` | creates `/run/nst` | Keep it, or set `bundle_dir` and add `ReadWritePaths=` for it. |
+
+The ordering lines are a convenience. The daemon waits for the settings
+service and the certificate store by itself, so a wrong or missing `After=`
+does not stop it from working. Change them in the template before the build,
+or with a unit override on the image.
+
+Other properties of the unit that constrain the platform:
+
+- `ProtectSystem=strict`: `bundle_dir` is the only path the daemon writes. A
+  `bundle_dir` outside the runtime directory needs a `ReadWritePaths=` line.
+- `RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK`.
+- An empty `CapabilityBoundingSet`: the unit assumes an ingress port above
+  1024.
+- No `User=`: the daemon runs as root, and the installed bus policy grants
+  the bus name to root.
+- `WatchdogSec=30`: the daemon pings at half that interval. It stops pinging
+  and exits 1 when its worker has been inside one library call for more than
+  10 s.
+
+If you set `dbus_busname`, install a bus policy file for that name as well.
+
+### Network and kernel
+
+| what | value | where it comes from | note |
+| --- | --- | --- | --- |
+| UDP telemetry ingress | default `0.0.0.0:10001` | the ingress object's `Address` and `Port` when set; else `udp_bind` and `udp_port` | Bound when the telemetry `Enabled` is true. |
+| TCP actuation ingress | the same address and port number | the same | Bound when the actuation `Enabled` is true. |
+| QUIC egress | UDP to `Address:Port`, default port 9095 | the telemetry object | Outbound only. TLS, verified against the trust bundle. |
+
+- **Bind address.** The default `0.0.0.0` listens on every interface. Set
+  `udp_bind`, or the ingress object's `Address`, to the address of the
+  interface your producers reach (see "Known limitations").
+- **Firewall.** The daemon configures none. The sockets above are what a
+  platform firewall has to let through.
+- **Port in use.** If another process holds the ingress port, or the address
+  is not on an interface, the daemon reports `Failed`, `IngressUnavailable`
+  and retries until the bind succeeds.
+- **Receive buffer.** `udp_rcvbuf` asks for a socket receive buffer; 0 keeps
+  the system default. By the library's README (`src/gateway/README.md`) the
+  start fails when the kernel limit `net.core.rmem_max` does not allow the
+  request; the daemon then reads `Failed`, `InvalidConfiguration` with the
+  library's text in the journal, and retries.
+- **DNS.** A host name in `Address` is resolved by the library in the
+  background and retried with the connect backoff.
+- **Time.** TLS certificates carry validity dates, so a BMC clock that is far
+  off can make the handshake fail. This is general TLS behaviour, not
+  something this daemon's code checks; the daemon would show `Running` with
+  `Connected` false.
+- **`Connected`.** It is meaningful only when the library is built with
+  `NST_ENABLE_STATISTICS=ON`. Otherwise it is always false.
+
+### Redfish
+
+The Redfish resource for NST is outside this repository, and this daemon
+never sees a Redfish request. From whatever Redfish service the platform has,
+the daemon needs two things: that service writes the settings properties
+above, one `Set` per property, and reads the five participant properties
+(`Name`, `Role`, `State`, `Reason`, `Connected`) for status. The Redfish
+property names and their semantics belong to the NST specification (the
+glossary cites its section 15.1 for the settings property names), not to
+this file. "What a PATCH means, and where progress is reported" says what
+the daemon does after a write.
+
+### Journal lines to look for
+
+Lines from the runner carry the prefix `gateway:`, lines from the library
+`gateway: library:`. `<path>` is the object path of the settings object that
+was asked.
+
+| dependency | when missing or wrong | journal line |
+| --- | --- | --- |
+| `gateway.conf` | absent means defaults; an unknown or duplicate key, a bad value, an unreadable file, not a regular file or over 1 MiB exits 1 before the bus is opened (`load_config_file`, `inputs/config_file.cpp`; `main`, `main.cpp`); a retired key is accepted and ignored with a warning | `config /etc/nst/gateway.conf: line N: unknown key 'quic_mode'` and the like; `config: key 'dbus_interface' is retired since contract 2.0 and ignored; remove the line` |
+| client certificate files | see "Client certificate" | `no client certificate at <path>: server authentication only`; `client certificate: ...`; `configure failed: set_quic_tls: ...` or `start: ...` with the library's detail; `client certificate watch on <dir>: ...; a change applies at the next settings change or daemon start` |
+| certificate store | see "Trust" | with a trust set: `Truststore ... unavailable: ...; keeping the trust bundle ...`; without one: `not started: Truststore ... unavailable: ...`; `not started: no certificate authority for the quic:// collector: ...`; at start, with no store named: `no Truststore configured ...` |
+| `bundle_dir` | unusable | `not started: trust bundle: bundle_dir ...` |
+| shared libraries | missing | `error while loading shared libraries: libnst_gateway.so...` (from the loader, not the daemon) |
+| the system bus | cannot connect, or lost later (`on_disconnected`, `main.cpp`) | `cannot connect to the system bus: ...`; later `bus connection lost; exiting for systemd to restart the unit` |
+| the bus policy | the bus refuses the name (`BusName::on_name_reply`, `outputs/dbus_iface.cpp`); a non-default name is warned about at start | `request_name <busname>: ...` with the bus's reason; `dbus_busname '...' differs from the contract default ...` |
+| the settings service | not on the bus, or a telemetry or actuation object missing: the daemon waits and re-reads on the retry timer and when the service gains its name (`on_name_owner_changed`, `main.cpp`). Objects that are there without the properties read as "both switches off": `Stopped`, `Disabled`, `READY=1` sent | `startup: GetAll <path> requested` (debug), then `settings object unavailable: GetAll on <path>: ...; not configured yet` (warning), `settings service appeared: GetAll <path> requested` (debug); after the first complete read the warning ends `; keeping the last known settings` |
+| the ingress address and port | the library's bind fails when the instance starts (`ingress_unavailable`, `outputs/participant_iface.cpp`) | `start: failed to bind UDP <address>: ...` or `start: failed to bind TCP <address>: ...` with the errno text, e.g. `Address already in use`, `Cannot assign requested address` |
+| the collector | not a start dependency | `library: ... failed ...; retrying` (info) |
+
+### Minimum to see it run
+
+The smallest set with which the daemon reaches `State` `Running`:
+
+1. A bus, and the right to own the daemon's bus name.
+2. A settings service with the telemetry and actuation objects, where the
+   telemetry object has `Enabled` true, an `Address`, and `Transport` ending
+   in `QUICStream`.
+3. A certificate store with at least one CA certificate, named by
+   `truststore_busname` and `truststore_path`.
+4. A writable `bundle_dir`.
+5. A free ingress address and port.
+
+No collector is needed for `Running`. Without one, `Connected` stays false.
+No client certificate, no ingress object and no systemd are needed either.
+
+A working reference for items 2 and 3 is in `tests/integration/`:
+
+- `fake_settings.py` hosts the three settings objects with `GetAll`, `Set`
+  and `PropertiesChanged`.
+- `fake_truststore.py` hosts a certificate store with `GetManagedObjects` and
+  the three change signals.
+- `run_session_bus.sh` starts both, writes a short `gateway.conf`, creates
+  test CAs with `openssl`, and drives the daemon to `Running` with no
+  collector.
+
+Both scripts use the session bus and need Python with `dbus` and `gi`. They
+show the D-Bus shape your services must have. They are test fakes: they do
+not persist anything and carry test-only methods. Run the daemon against them
+natively with `bus = session` (see "Running natively") before you bring it up
+on the target.
 
 ## Threads
 
@@ -327,9 +617,9 @@ workers are the library's.
 
 | thread | runs | waits on |
 | --- | --- | --- |
-| loop (`main`) | the sd-event loop: bus replies and signals, the settle timer, the retry timer, the watchdog timer, SIGTERM/SIGINT, the runner's eventfd | nothing but the loop. Every bus call is asynchronous (`request_settings` uses `sd_bus_call_method_async`; the bus name is requested with `sd_bus_request_name_async`, `outputs/dbus_iface.cpp:108`) |
+| loop (`main`) | the sd-event loop: bus replies and signals, the settle timer, the retry timer, the watchdog timer, SIGTERM/SIGINT, the runner's eventfd | nothing but the loop. Every bus call is asynchronous (`request_get_all`, `inputs/settings_source.cpp`, uses `sd_bus_call_method_async`; the bus name is requested with `sd_bus_request_name_async` in `BusName::request`, `outputs/dbus_iface.cpp`) |
 | worker (`GatewayRunner::worker_main`) | stop, destroy, create, configure, name resolution, bind and start of the library instance (`handle_command`, `handle_instance_ended`) | the command queue (`_queue_cv`) |
-| wait (`gateway_runner.cpp:418-428`) | `nst_gateway_wait()` on the live instance; on return it sets `_instance_ended` and wakes the worker | the library |
+| wait (started in `GatewayRunner::handle_command`, `gateway_runner.cpp`) | `nst_gateway_wait()` on the live instance; on return it sets `_instance_ended` and wakes the worker | the library |
 
 The worker reports each state change through the eventfd; the loop copies
 the reported state into the façade as one snapshot taken under one lock
@@ -338,7 +628,7 @@ the reported state into the façade as one snapshot taken under one lock
 Two facts keep the daemon threads safe, and both are tested:
 
 1. `std::thread _worker` is the last data member of `GatewayRunner`
-   (`gateway_runner.hpp:190`): the constructor starts it in the initializer
+   (`gateway_runner.hpp`): the constructor starts it in the initializer
    list, so every mutex, condition variable and flag it touches exists
    before the thread does and outlives it. With the thread declared first,
    the worker could park on a not-yet-constructed condition variable and
@@ -346,10 +636,10 @@ Two facts keep the daemon threads safe, and both are tested:
    construction always reaches the worker"; the runner suite runs clean
    under ThreadSanitizer.
 2. The worker records the start of every library call in an atomic
-   (`Busy`, `gateway_runner.hpp:149-155`); `busy_for()` reads it. When a
-   watchdog is configured, `on_watchdog` (`main.cpp:336-363`) skips the ping
+   (`Busy`, `gateway_runner.hpp`); `busy_for()` reads it. When a
+   watchdog is configured, `on_watchdog` (`main.cpp`) skips the ping
    and exits 1 when the worker has been inside one call for more than
-   `kWorkerStallLimit` (10 s, `main.cpp:54`). Test: "busy_for() measures the
+   `kWorkerStallLimit` (10 s, `main.cpp`). Test: "busy_for() measures the
    time inside a library call and is zero otherwise".
 
 The only blocking wait is at teardown, after the loop has ended:
@@ -357,7 +647,7 @@ The only blocking wait is at teardown, after the loop has ended:
 nothing starts the gateway again after it returns; the worker also takes no
 queued apply once the destructor has set `_quit`) and waits at most
 `kStopDeadline` (2 s) for the worker to confirm the stop. If it does not,
-`main.cpp:545-550` logs "worker stuck",
+`main` (`main.cpp`) logs "worker stuck",
 flushes and closes the bus and calls `std::_Exit(1)` without destroying the
 runner; systemd restarts the unit. The runner's destructor always joins the
 worker, which captures `this`; it is never detached, so after a failed
@@ -420,7 +710,8 @@ leave on the retry timer or a settings change; a `Degraded` runner is never
 Every change stops and destroys the instance and creates a new one: the C
 API configures before start and has no reconfigure. During that
 reconfiguration the runner publishes no intermediate stop
-(`stop_instance(false)`, `gateway_runner.cpp:374`): the next value follows
+(`stop_instance(false)` in `handle_command`, `gateway_runner.cpp`): the next
+value follows
 at once. A host stop (`GatewayRunner::stop`, used at teardown) is the
 runner's "stopped by the daemon", so a `Stopped` runner never carries an
 empty error text in the journal. Tests: "a reconfiguration publishes no
@@ -440,8 +731,8 @@ library's bind failure text (`failed to bind UDP ...` or `failed to bind
 TCP ...`, `ingress_unavailable`), `Failed`/`InvalidConfiguration` for any
 other detail, and `Failed`/`LibraryLost` when the instance ended on its own
 (`gateway workers ended: ...`, `library_lost`). A running value is "already
-applied" only while an instance exists (`same_instance`,
-`gateway_runner.cpp:367`): after a stop, the same settings start a new one.
+applied" only while an instance exists (`same_instance` in `handle_command`,
+`gateway_runner.cpp`): after a stop, the same settings start a new one.
 
 The switch combinations, the settle timer and the retry timer are
 described once under "Settings handling".
@@ -492,7 +783,7 @@ or retry read has failed triggers a new chain, which reads its values with
 everything else, and a snapshot made of signal values alone is never
 derived or published
 (`on_settings_changed`), so a single `Enabled` write cannot turn into
-`Stopped` "no collector endpoint configured" and `READY=1` before the
+`Failed` "no collector endpoint configured" and `READY=1` before the
 objects were ever read. Tests: integration steps 0, 2d' and 8;
 "settings_objects: the channel objects derive from gateway.conf's root
 path and interface", "parse_object_reply merges each channel object into
@@ -539,8 +830,14 @@ skipped.
 | `Address` an IPv6 literal | bracketed in the URI (`quic://[fd00::2]:9095`) |
 | `Transport` anything but `QUICStream`: `UDP` (also when absent), `QUICDatagram`, an unknown value | when either switch is on and `Address` is not empty: nothing is started, `Failed`, Reason `TransportNotAllowed` (journal: "egress transport `<value>` is not supported on this gateway; QUICStream only"). The rows above come first: both switches off reads `Stopped`/`Disabled`, an empty `Address` with a switch on reads `Failed`/`InvalidConfiguration`, whatever the `Transport`. The QUIC stream is the only egress this gateway implements (glossary: "QUIC stream only"). The interface keeps its three `Transport` values for other platforms |
 | `Transport` `QUICStream` | the QUIC stream egress `quic://Address:Port` (`nst_gateway_set_quic_mode` stream, always); `ActuationEnabled` true opens the TCP actuation ingress on the same stream (see "One endpoint") |
-| `Enabled` false, `ActuationEnabled` true | an actuation-only instance: the QUIC stream and the TCP ingress are up, no UDP telemetry ingress is added (`configure`, `gateway_runner.cpp:325-331`), so nothing is forwarded; the ready line says `telemetry muted (Enabled is false)` |
+| `Enabled` false, `ActuationEnabled` true | an actuation-only instance: the QUIC stream and the TCP ingress are up, no UDP telemetry ingress is added (`configure`, `gateway_runner.cpp`), so nothing is forwarded; the ready line says `telemetry muted (Enabled is false)` |
 | QUIC egress | the Truststore is read first and the trust bundle is passed as the trust root (`nst_gateway_set_quic_tls`); no certificate authority is `Failed`, Reason `InvalidConfiguration`; see "Trust" |
+
+`derive` checks in this order, and the first condition that applies decides:
+both switches off; an ingress object `Address` that cannot be parsed; an
+empty collector `Address`; a `Transport` other than `QUICStream`; a collector
+`Address` that cannot be parsed. The table above lists the results, not the
+order.
 
 The two switches are independent (glossary: "independent switches").
 Toggling either while the other is on is a different `Desired`, so the
@@ -566,7 +863,7 @@ host name or IP address, not taken`) while the participant reads
 `Failed`/`InvalidConfiguration`. When the actuation
 switch is on the TCP actuation ingress is opened on the same address and
 port number (`Desired::tcp_bind`, `Desired::tcp_port`,
-`runner/desired_state.hpp`; `configure`, `gateway_runner.cpp:332-343`).
+`runner/desired_state.hpp`; `configure`, `gateway_runner.cpp`).
 UDP and TCP ports are distinct sockets, so nothing collides. There are no
 separate actuation keys or properties. An IPv6 bind address is bracketed
 in the TCP URI. Tests: `tests/inputs/desired_state_test.cpp` (three
@@ -579,7 +876,7 @@ integration steps 2d' and 4.
 
 - **Settle.** A `PropertiesChanged` applied in place and every usable
   `GetAll` reply re-arm a one-shot timer of `kSettleUsec` = 300 ms
-  (`schedule_apply`, `main.cpp:158-177`); a signal that triggers a new
+  (`schedule_apply`, `main.cpp`); a signal that triggers a new
   `GetAll` instead (invalidated property, read in flight, no complete read
   yet) does not arm it, its reply will. `apply_settings` runs once when it
   fires, on the
@@ -589,7 +886,7 @@ integration steps 2d' and 4.
   by one call to the fake settings service, so the burst never straddles
   the settle time).
 - **Retry.** One timer serves two cases (`arm_retry`, `on_retry`,
-  `main.cpp:104-134`): a `GetAll` that failed (not sent, or an error
+  `main.cpp`): a `GetAll` that failed (not sent, or an error
   reply; `read_due`, set whether or not a snapshot was applied before,
   cleared by the next usable reply), and an instance whose start failed
   or that died (the runner's `Degraded`: the participant reads `Failed`,
@@ -609,7 +906,7 @@ integration steps 2d' and 4.
   after an invalidated property.
   The runner also retries on the next apply whatever the state: a failed
   runner never treats a value as "already applied"
-  (`handle_command`, `gateway_runner.cpp:363-372`). Test: "Degraded retries
+  (`handle_command`, `gateway_runner.cpp`). Test: "Degraded retries
   on the next apply" (runner suite).
 - **Announcements.** `PropertiesChanged` carries `State`, `Reason` and
   `Connected` once per change of any of them (`ParticipantView::update`,
@@ -717,7 +1014,7 @@ is no Truststore to read or watch, and the daemon logs a warning at start.
   certificate: the library logs
   `QUIC transport shutdown with 0x<status> on host:port`, which
   `library_log_level` keeps at debug, so at info the journal names no
-  reason (seen on vr-nvl-bmc, 26 Nov 2026). The library's
+  reason. The library's
   line "QUIC peer certificate does not chain to the configured CA on
   host:port" (info) comes only when MsQuic accepts the chain and libnst's
   own check of the configured CA refuses it; libnst's `test_quic.cpp`
@@ -743,6 +1040,10 @@ no default. On NVIDIA BMCs both keys name the file of the certificate
 manager's NST client store (`nvidiaNstClient`), which holds the certificate
 and its key in one PEM file and does not exist until an identity is
 installed over Redfish.
+
+This input, with its file watch, exists from contract 3.4. A daemon built
+from an earlier revision has the two keys but no watch on the files; the
+contract history below says what 3.4 changed.
 
 - **Read.** Every apply that runs an instance reads the files
   (`read_client_identity`, `inputs/client_identity`). No certificate file
@@ -848,7 +1149,8 @@ default bus name is the placeholder). The installed bus policy
 (`data/xyz.openbmc_project.Telemetry.NstGateway.conf`) grants ownership of
 the default name only: a platform that overrides `dbus_busname` installs a
 matching policy file under `dbus-1/system.d` as well, or the daemon exits 1
-when the bus refuses the name (`BusName::on_name_reply`, `main.cpp`),
+when the bus refuses the name (`BusName::on_name_reply`,
+`outputs/dbus_iface.cpp`),
 without ever sending `READY=1`; it warns at startup when the name differs
 from the default. The participant vtable is registered first and the name
 is requested afterwards, asynchronously, so the object is complete when the
@@ -858,8 +1160,9 @@ applied (see "systemd").
 ### The participant interface
 
 The daemon serves `com.nvidia.Telemetry.Nst.Participant`
-(phosphor-dbus-interfaces,
-`yaml/com/nvidia/Telemetry/Nst/Participant.interface.yaml`) on its object
+(`contract.json` names its source as phosphor-dbus-interfaces,
+`yaml/com/nvidia/Telemetry/Nst/Participant.interface.yaml`; that file is not
+in this repository) on its object
 and nothing else: the one interface every NST participant publishes, the
 gateway and each producer alike, so a reader can find all of them by this
 name alone and compose one status view without knowing the gateway or the
@@ -901,7 +1204,8 @@ prefix (`handle_instance_ended`); any other `Degraded` detail (a create,
 configure or start refusal) is `InvalidConfiguration`. Only a `Degraded`
 runner reads any of the three, and a `Degraded` runner never reads
 `Running`. Text matching is a stand-in until the library reports distinct
-status codes (asked of the NST team, "Open asks"). The runner's own retry
+status codes (see "Open items in the library and the contract"). The runner's
+own retry
 of a `Degraded` start is unchanged, so the Reason clears without any action
 when the port is free again or the next start succeeds.
 
@@ -1028,9 +1332,9 @@ on these points:
 | unit | daemon |
 | --- | --- |
 | `Type=notify`, `TimeoutStartSec=60` | `READY=1` goes out once, when the first configuration has been applied (the participant reads `Running`, `Stopped`/`Disabled` or `Failed`; no longer `SettingsNotRead`), not when the bus name is owned (`publish_state`, `main.cpp`). A daemon that never gets there is a start timeout and is restarted. |
-| `WatchdogSec=30` | `watchdog_interval_usec` (`outputs/systemd_notify.cpp:20-25`) reads `WATCHDOG_USEC` and pings at half of it. When a watchdog is configured, `on_watchdog` pings only while the worker has been inside one library call for at most 10 s (`kWorkerStallLimit`); beyond that it logs and exits 1 so systemd restarts the unit now rather than at the watchdog deadline. Without `WatchdogSec` there is no timer and no stall check. |
+| `WatchdogSec=30` | `watchdog_interval_usec` (`outputs/systemd_notify.cpp`) reads `WATCHDOG_USEC` and pings at half of it. When a watchdog is configured, `on_watchdog` pings only while the worker has been inside one library call for at most 10 s (`kWorkerStallLimit`); beyond that it logs and exits 1 so systemd restarts the unit now rather than at the watchdog deadline. Without `WatchdogSec` there is no timer and no stall check. |
 | `TimeoutStopSec=10` | On SIGTERM or SIGINT the daemon sends `STOPPING=1` and leaves the loop (`on_signal`); teardown waits at most 2 s for the worker (`GatewayRunner::stop`). `TimeoutStopSec` is the backstop for a hang in the bus close, not the normal stop time, which is under a second. |
-| `Restart=always`, `RestartSec=2`, `StartLimitIntervalSec=0` | Exit code 0 on a clean stop. Exit 1 on a configuration or bus error at start, when the bus connection is lost (the daemon matches the connection's `Disconnected` signal, `on_disconnected`, `main.cpp:373-379`, and leaves through its normal teardown; there is no reconnect), when the bus refuses the name, when the worker does not confirm the stop within 2 s, and when the worker is stuck. Every one of those is a restart; an explicit `systemctl stop` is not. |
+| `Restart=always`, `RestartSec=2`, `StartLimitIntervalSec=0` | Exit code 0 on a clean stop. Exit 1 on a configuration or bus error at start, when the bus connection is lost (the daemon matches the connection's `Disconnected` signal, `on_disconnected`, `main.cpp`, and leaves through its normal teardown; there is no reconnect), when the bus refuses the name, when the worker does not confirm the stop within 2 s, and when the worker is stuck. Every one of those is a restart; an explicit `systemctl stop` is not. |
 | `STATUS=` | `STATUS=<runner state>: <endpoint or error>` on every change (`publish_state`), in the runner's own names (`Stopped`, `Starting`, `Ready`, `Degraded`); the bus shows the participant vocabulary. |
 | `RuntimeDirectory=nst` | `bundle_dir` defaults to `/run/nst`; the trust bundle `trust-<content hash>.pem` is written there (see "Trust"). |
 
@@ -1041,14 +1345,18 @@ The unit carries the usual hardening (`NoNewPrivileges`, an empty
 `RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK`); the ports
 are above 1024, so no capability is needed. The daemon still runs as root
 because the installed bus policy grants the bus name to root; a dedicated
-service user is a follow-up together with the policy change. The hardening
-set is not yet verified on a BMC image.
+service user is a follow-up together with the policy change. This unit, with
+this hardening set, is the one NVIDIA's release BMC images run; on another
+image check it against that image's paths (see "systemd unit: what to
+change").
 
 Logs go to stderr with `<N>` level prefixes, so journald records the level.
 Messages from the library's diagnostic callback that contain `fail`, `error`,
-`retry`, `refused`, `timed out`, `unreachable` or `rejected` are logged at
-info (`library_log_level`, `gateway_runner.cpp:48-57`); its per-packet
-chatter needs `log_level=debug`.
+`retry`, `refused`, `timed out`, `unreachable`, `rejected` or
+`does not chain` are logged at info (`library_log_level`,
+`gateway_runner.cpp`). That includes the library's line for each payload it
+drops when a send fails, which contains `fail`; its other per-packet
+messages need `log_level=debug`.
 
 ## Build
 
@@ -1081,6 +1389,72 @@ Under Yocto, `PKG_CONFIG_SYSROOT_DIR` is stripped from the pkg-config paths.
 The `ExecStart` paths in the unit are the configure-time layout, like
 `libnst.pc`.
 
+### Options and what they require
+
+| option | default | what it does and needs |
+| --- | --- | --- |
+| `NST_BUILD_OPENBMC_EXTENSION` | `OFF` | `ON` builds the daemon. Needs pkg-config, `libsystemd` 246 or newer, a Python 3 interpreter at build time and a C++17 compiler. |
+| `NST_ENABLE_QUIC` | `ON` | Must stay `ON`: configuring the extension with it `OFF` is a configure error, since the daemon's only egress is a QUIC stream. |
+| `NST_ENABLE_STATISTICS` | `OFF` | `ON` makes the participant's `Connected` live. With `OFF` it is always false. |
+| `NST_USE_SYSTEM_MSQUIC`, `NST_USE_SYSTEM_DEPS` | `OFF` | Link the image's MsQuic and fmt instead of the vendored trees; see "System dependencies" in the library's top-level `README.md`. |
+
+### What the build installs
+
+| file | destination |
+| --- | --- |
+| `nst-gateway-openbmc` | `CMAKE_INSTALL_BINDIR` |
+| `nst-gateway-openbmc.service` | `NST_OPENBMC_SYSTEMD_UNIT_DIR` |
+| `xyz.openbmc_project.Telemetry.NstGateway.conf` (bus policy) | `NST_OPENBMC_DBUS_POLICY_DIR` |
+| `gateway.conf.example`, `contract.json`, `README.md` | `CMAKE_INSTALL_DOCDIR/openbmc` |
+
+All are in the install component `libnst`. The build does not install the
+configuration file the unit names (`gateway.conf` under
+`CMAKE_INSTALL_FULL_SYSCONFDIR/nst`); the platform package installs it. The
+unit is installed, not enabled.
+
+### Packaging for an OpenBMC image
+
+The repository's recipe `openbmc/libnst_git.bb` (at the root of the library
+tree) builds the library from the release source tarball; the library's
+top-level `README.md` describes it under "OpenBMC". It does not build this
+daemon: its CMake options do not set `NST_BUILD_OPENBMC_EXTENSION`, and its
+only build dependencies are `openssl-native` and `perl-native`. A platform
+recipe has to add:
+
+- `-DNST_BUILD_OPENBMC_EXTENSION=ON` to the CMake options, and
+  `-DNST_ENABLE_STATISTICS=ON` when `Connected` is to be live;
+- a build dependency on systemd (for `libsystemd`) and on pkg-config, and
+  Python 3 on the build host for the contract generator;
+- the installed unit and bus policy file in a package, and the unit enabled;
+- `/etc/nst/gateway.conf` with the platform's keys;
+- what "What the daemon needs from your BMC" lists outside this repository.
+
+This list is read from the build files. No recipe with these additions is
+part of this repository, and none was built for this text.
+
+### Versions and library updates
+
+The daemon is built in-tree with `libnst_gateway` from the same commit. The
+build declares no library version for it and it is not tested against
+another library revision. `contract_version` in `contract.json` covers the
+D-Bus side only. After a library update, re-check what the daemon takes from
+the library beyond the C API:
+
+- the bind failure text `failed to bind UDP` / `failed to bind TCP` of
+  `src/network/socket.cpp`, which `ingress_unavailable` matches for the Reason
+  `IngressUnavailable`;
+- the statistics counters `NST_STATISTICS_CONNECTIONS_ESTABLISHED` and
+  `NST_STATISTICS_CONNECTIONS_CLOSED`, from which `Connected` is derived;
+- the wording of the library's log lines that `library_log_level` matches to
+  keep failures at info;
+- the host name rules of the library's URI parser (`src/common/uri.cpp`),
+  which `derive` repeats;
+- the C API functions the runner calls (`nst_gateway.h`);
+- with `NST_USE_SYSTEM_MSQUIC`, the MsQuic version rule in the library's
+  top-level `README.md`.
+
+Then run the `openbmc_extension` tests ("Running natively").
+
 ## Running natively
 
 ```bash
@@ -1093,8 +1467,9 @@ ctest --test-dir build -R openbmc_extension --output-on-failure
 The seven tests are listed in `tests/CMakeLists.txt`: three contract checks
 (`contract_schema`, `contract_gateway_conf`, `contract_readme`), `inputs`,
 `outputs`, `runner` and `integration`. The session-bus tests need
-`dbus-run-session` and `busctl`; the integration test also needs Python 3
-with `dbus` and `gi` (`run_session_bus.sh:18-21`); each skips with exit 77
+`dbus-run-session` and `busctl`; the integration test also needs `openssl`
+and Python 3 with `dbus` and `gi` (checked at the top of
+`run_session_bus.sh`); each skips with exit 77
 when a tool is missing. For ThreadSanitizer configure a second build
 directory with `-DCMAKE_CXX_FLAGS="-fsanitize=thread -g -O1"` and run
 `nst_ext_runner_test` from it; the runner suite is expected clean.
@@ -1162,16 +1537,67 @@ the running daemon; no test outside `tests/integration/` opens a network
 socket or links the real library. C++ tests use the repository's vendored
 Catch2.
 
+## Checking it on your BMC
+
+This list is taken from the tool sources in this repository. It was not run
+as a procedure on a BMC, and it gives no expected journal sequence.
+
+- **The published object.** `tests/contract/conformance.py` compares the live
+  object with `contract.json`: the participant interface, its five properties
+  and their types, no method, no other interface of the daemon's own, `Name`,
+  `Role` and a valid `State`. It calls `busctl --system` and has no option
+  for a remote bus, so it runs only where `busctl` reaches the BMC's system
+  bus, and it needs Python 3 there. A BMC image without Python 3 cannot run
+  it on the target. With the default names:
+
+  ```bash
+  python3 tests/contract/conformance.py contract.json \
+      xyz.openbmc_project.Telemetry.NstGateway \
+      /xyz/openbmc_project/telemetry/nst_gateway
+  ```
+
+  It prints `conformance OK: ...`, or the problems it found and exits 1.
+- **The state.** Read `State`, `Reason` and `Connected` with the call the
+  script itself uses:
+
+  ```bash
+  busctl --system get-property <busname> <path> \
+      com.nvidia.Telemetry.Nst.Participant State
+  ```
+
+  The values are under "The participant interface". The unit's systemd status
+  line carries the runner's own state name with the egress URI or the error.
+- **A test collector.** `nstener` (`tools/nstener/` in the library tree) can
+  listen for the QUIC stream:
+
+  ```bash
+  nstener --transport quic --quic-mode stream \
+      --host <address> --port <port> \
+      --cert server.pem --key server.key
+  ```
+
+  A QUIC listener requires `--cert` and `--key`. `--quic-mode` defaults to
+  `datagram`, so `stream` must be given. `--ca <file>` makes the listener
+  require a client certificate. The port must be in 1024-65535. The
+  certificate authority of `server.pem` has to be in the certificate store,
+  and the certificate has to be valid for the name in `Address` unless
+  `quic_server_name` overrides it (see "Network"). With the telemetry object's
+  `Address` and `Port` pointing at the listener, `Connected` should read true
+  in a statistics build.
+
 ## Porting guide: this daemon on a partner BMC, OpenBMC or another stack
 
 A partner's BMC either runs OpenBMC or another stack; the daemon serves
 both, in two different ways.
 
-**On OpenBMC.** Build the daemon as it is ("Build"), install the unit, the
-bus policy file and `/etc/nst/gateway.conf` ("systemd", "Configuration
-file"), and provide the settings objects ("Contracts with the BMC", "What
+**On OpenBMC.** Build the daemon as it is ("Build"), install the unit and the
+bus policy file ("systemd"), and add `/etc/nst/gateway.conf` yourself: the
+build installs only `gateway.conf.example` under the documentation
+directory, the platform installs the real file ("Configuration file").
+Provide the settings objects ("Contracts with the BMC", "What
 the platform provides": the interface definitions, persisted
-settings-manager objects, the Redfish mapping).
+settings-manager objects, the Redfish mapping). "What the daemon needs from
+your BMC" is the checklist.
 Names that differ from the defaults (settings bus name, path or interface;
 the daemon's own bus name or path) can be overridden in `gateway.conf`. The
 ingress address and port in `gateway.conf` (`udp_bind`, `udp_port`) are the
@@ -1186,7 +1612,8 @@ thin layers that speak sd-bus and systemd, and rewrite the wiring in your
 loop. The daemon is three layers in three directories. `CMakeLists.txt` declares
 each layer's dependencies as link rules. One is enforced by the build:
 `nst_gateway.h` is on no include path but the runner's
-(`CMakeLists.txt:47-51`), so an `inputs/` or `outputs/` file that includes
+(the `nst_ext_runner` target in `CMakeLists.txt`), so an `inputs/` or
+`outputs/` file that includes
 it fails to compile. The others (no `inputs/` header in `outputs/`, no D-Bus
 or systemd header in `runner/`) are not enforced by the final link of the
 three libraries into one executable; they are checked from the includes.
@@ -1200,8 +1627,10 @@ three libraries into one executable; they are checked from the includes.
 
 Two checks anyone can make from the includes alone: only `runner/`
 includes `nst_gateway.h` and no other file names a library symbol; no file
-includes a Redfish, HTTP or vendor header, and no string in the tree names a
-satellite controller, an HMC or a vendor path.
+includes a Redfish, HTTP or vendor header. NVIDIA names are in the tree in
+two places: the `com.nvidia` root of the participant interface
+(`contract.json`, `outputs/participant_iface.cpp`) and the certificate
+manager unit names in the `After=` line of the unit template.
 
 Only one of the three layers depends on OpenBMC; the other two are the part
 a BMC on another stack takes as is.
@@ -1244,7 +1673,29 @@ Keep the daemon free of platform, vendor and Redfish knowledge; that belongs
 to the platform layer. A change in a layer directory comes with its tests in
 `tests/<layer>/`; a change that crosses a layer boundary (a new field in
 `desired_state.hpp`, a new property) touches the contract and is agreed
-between the NST team and the platform integrators.
+between the library's maintainers and the platform integrators.
+
+## Known limitations
+
+1. **The sensor manifest after a change.** Every change of the settings, of
+   the trust set or of the client certificate stops and destroys the gateway
+   instance and creates a new one. The library's manifest cache belongs to
+   the instance, so the new instance starts with an empty cache. The library
+   sends its cached manifest by itself each time the collector connection
+   becomes ready (`Runtime::OutputReady`, `src/gateway/runtime.cpp`), and
+   this daemon never calls `nst_gateway_dispatch_cached_manifest`. After
+   such a change the collector therefore gets its first sensor manifest only
+   when the producers send theirs again; until then it receives values it
+   cannot name.
+2. **The default ingress listens on every interface.** `udp_bind` defaults to
+   `0.0.0.0`, for the UDP telemetry ingress and the TCP actuation ingress
+   alike, and the daemon configures no authentication on either. Set
+   `udp_bind`, or the ingress object's `Address`, to the interface the
+   producers reach.
+3. **`Connected` needs a statistics build.** Without `NST_ENABLE_STATISTICS`
+   it is always false (see "Open items in the library and the contract").
+4. **One egress.** The QUIC stream to one collector; there is no second
+   egress and no other transport (glossary: "QUIC stream only").
 
 ## Open items
 
@@ -1258,7 +1709,10 @@ between the NST team and the platform integrators.
    either way, and when the property disagrees with that rule the rule wins
    and the participant reads `Failed`, `TransportNotAllowed`.
 
-## Open asks to the NST team
+## Open items in the library and the contract
+
+What this daemon still needs from the library or from the contract. Each
+item is open at this revision.
 
 1. A vendor-neutral D-Bus bus name for this daemon. `xyz.openbmc_project`
    is reserved for phosphor-dbus-interfaces and a vendor name is wrong for a
