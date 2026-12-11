@@ -16,9 +16,9 @@ namespace wire = nst::actuation::v1;
 
 #define CHECK_SCHEMA_MATCH(cpp_enum, wire_enum) static_assert(static_cast<int>(cpp_enum) == static_cast<int>(wire_enum), #cpp_enum " must match " #wire_enum)
 CHECK_SCHEMA_MATCH(KnobType::CPU_POWER, wire::KnobType_CPUPower);
-CHECK_SCHEMA_MATCH(KnobType::GPU_POWER, wire::KnobType_GPUPower);
+CHECK_SCHEMA_MATCH(KnobType::GPU_POWER, wire::KnobType_GPUBasePower);
 CHECK_SCHEMA_MATCH(wire::KnobType_CPUPower, wire::UKnob_CPUPowerKnob);
-CHECK_SCHEMA_MATCH(wire::KnobType_GPUPower, wire::UKnob_GPUBasePowerWatts);
+CHECK_SCHEMA_MATCH(wire::KnobType_GPUBasePower, wire::UKnob_GPUBasePowerWatts);
 CHECK_SCHEMA_MATCH(wire::KnobType_GPUWPS, wire::UKnob_GPUWPSKnob);
 CHECK_SCHEMA_MATCH(wire::KnobType_FirmwareVersion, wire::UKnob_FirmwareVersionKnob);
 CHECK_SCHEMA_MATCH(ActuationStatus::OK, wire::StatusCode_Ok);
@@ -174,7 +174,7 @@ static KnobResult query_knob(const ActuationState &state, const wire::KnobDescri
     case wire::KnobType_CPUPower:
         type = KnobType::CPU_POWER;
         break;
-    case wire::KnobType_GPUPower:
+    case wire::KnobType_GPUBasePower:
         type = KnobType::GPU_POWER;
         break;
     default:

@@ -188,7 +188,7 @@ static flatbuffers::Offset<wire::Knob> CreateKnob(flatbuffers::FlatBufferBuilder
     {
     case wire::KnobType_None:
         break;
-    case wire::KnobType_GPUPower:
+    case wire::KnobType_GPUBasePower:
         table = wire::CreateGPUBasePowerWatts(builder, &device, knob.watts).Union();
         break;
     case wire::KnobType_GPUWPS:
@@ -333,9 +333,9 @@ TEST_CASE("Actuation - announcement lists every knob with its device", "[actuati
 
     CHECK(DescriptorsOf(*Verified<wire::ActuationAnnouncement>(state->announcement))
           == std::vector<Descriptor>{
-              { wire::KnobType_CPUPower, DEVICE_A, CPU_0 },
-              { wire::KnobType_GPUPower, DEVICE_B, GPU_0 },
-              { wire::KnobType_GPUPower, DEVICE_B, GPU_1 }
+              { wire::KnobType_CPUPower,     DEVICE_A, CPU_0 },
+              { wire::KnobType_GPUBasePower, DEVICE_B, GPU_0 },
+              { wire::KnobType_GPUBasePower, DEVICE_B, GPU_1 }
     });
 }
 
@@ -351,9 +351,9 @@ TEST_CASE("Actuation - request routes knobs by device and locator", "[actuation]
     Bytes storage;
     const auto reply = Handle(*state,
         RequestBody(42, {
-                            { wire::KnobType_GPUPower, DEVICE_B, GPU_1, -1.0F  },
-                            { wire::KnobType_GPUPower, DEVICE_B, GPU_0, 300.0F },
-                            { wire::KnobType_CPUPower, DEVICE_A, CPU_0, 250.5F }
+                            { wire::KnobType_GPUBasePower, DEVICE_B, GPU_1, -1.0F  },
+                            { wire::KnobType_GPUBasePower, DEVICE_B, GPU_0, 300.0F },
+                            { wire::KnobType_CPUPower,     DEVICE_A, CPU_0, 250.5F }
     }));
 
     CHECK(recorder.Calls()
@@ -382,9 +382,9 @@ TEST_CASE("Actuation - unsupported types and invalid knobs are rejected without 
             { static_cast<wire::KnobType>(9), DEVICE_A, CPU_0, 1.0F },
             { wire::KnobType_GPUWPS, DEVICE_B, GPU_0, 1.0F },
             { wire::KnobType_FirmwareVersion, DEVICE_A, CPU_0, 1.0F },
-            { wire::KnobType_GPUPower, DEVICE_A, GPU_0, 1.0F },
+            { wire::KnobType_GPUBasePower, DEVICE_A, GPU_0, 1.0F },
             { wire::KnobType_CPUPower, unknown_device, CPU_0, 1.0F },
-            { wire::KnobType_GPUPower, DEVICE_B, MakeLocator(0xA0, 2), 1.0F },
+            { wire::KnobType_GPUBasePower, DEVICE_B, MakeLocator(0xA0, 2), 1.0F },
             { wire::KnobType_CPUPower, DEVICE_A, GPU_0, 1.0F }
     })
         knobs.push_back(CreateKnob(builder, knob));
@@ -449,9 +449,9 @@ TEST_CASE("Query - reads registered knobs and echoes their locators in request o
     Bytes storage;
     const auto reply = HandleQuery(*state, QueryBody(77, {
                                                              { wire::KnobType_CPUPower, DEVICE_A, CPU_0 },
-                                                             { wire::KnobType_GPUPower, DEVICE_B, GPU_0 }, // registered without a query callback
+                                                             { wire::KnobType_GPUBasePower, DEVICE_B, GPU_0 }, // registered without a query callback
                                                              { wire::KnobType_CPUPower, unknown_device, CPU_0 },
-                                                             { wire::KnobType_GPUPower, DEVICE_B, MakeLocator(0xA0, 2) },
+                                                             { wire::KnobType_GPUBasePower, DEVICE_B, MakeLocator(0xA0, 2) },
                                                              { wire::KnobType_GPUWPS, DEVICE_B, GPU_0 },
                                                              { wire::KnobType_None, DEVICE_A, CPU_0 },
                                                              { wire::KnobType_CPUPower, DEVICE_A, CPU_0 }
@@ -691,8 +691,8 @@ TEST_CASE("Actuation - announces on connect whatever the configuration order", "
         announcement = controller.Announcement(1, storage);
     CHECK(DescriptorsOf(*announcement)
           == std::vector<Descriptor>{
-              { wire::KnobType_GPUPower, DEVICE_B, GPU_0 },
-              { wire::KnobType_GPUPower, DEVICE_B, GPU_1 }
+              { wire::KnobType_GPUBasePower, DEVICE_B, GPU_0 },
+              { wire::KnobType_GPUBasePower, DEVICE_B, GPU_1 }
     });
     CHECK(std::get<std::string>(nst->GetConfig(ConfigKey::ACTUATION_ENDPOINT_URL)) == ActuationURL(reservation.port));
 }
@@ -733,7 +733,7 @@ TEST_CASE("Actuation - request round trip, re-announcement, device removal, and 
               { wire::KnobType_CPUPower, DEVICE_A, CPU_0 }
     });
     controller->Send(RequestBody(12, {
-                                         { wire::KnobType_GPUPower, DEVICE_B, GPU_0, 1.0F }
+                                         { wire::KnobType_GPUBasePower, DEVICE_B, GPU_0, 1.0F }
     }));
     CHECK(StatusesOf(*controller->Response(4, storage)) == std::vector<wire::StatusCode>{ wire::StatusCode_InvalidKnob });
 
@@ -770,8 +770,8 @@ TEST_CASE("Query - round trip over TCP alongside actuation with the same request
     recorder.Value(CPU_0, 140.0F);
     controller.Send(QueryBody(5,
                         {
-                            { wire::KnobType_CPUPower, DEVICE_A, CPU_0 },
-                            { wire::KnobType_GPUPower, DEVICE_B, GPU_0 }
+                            { wire::KnobType_CPUPower,     DEVICE_A, CPU_0 },
+                            { wire::KnobType_GPUBasePower, DEVICE_B, GPU_0 }
     }),
         nst::PAYLOAD_TYPE_QUERY_REQUEST_V1);
     const auto *response = controller.QueryResponse(first + 1, storage);
@@ -810,11 +810,11 @@ TEST_CASE("Actuation - endpoint closure answers before callback cleanup", "[actu
     nst->SetConfig(ConfigKey::ACTUATION_ENDPOINT_URL, ActuationURL(reservation.port));
     Bytes storage;
     REQUIRE(controller.Announcement(0, storage)->knobs()->size() == 3);
-    controller.Send(
-        RequestBody(101, {
-                             { wire::KnobType_GPUPower, DEVICE_A, CPU_0, 100.0F },
-                             { wire::KnobType_GPUPower, DEVICE_A, GPU_0, 200.0F },
-                             { wire::KnobType_GPUPower, DEVICE_A, GPU_1, 300.0F }
+    controller.Send(RequestBody(101,
+        {
+            { wire::KnobType_GPUBasePower, DEVICE_A, CPU_0, 100.0F },
+            { wire::KnobType_GPUBasePower, DEVICE_A, GPU_0, 200.0F },
+            { wire::KnobType_GPUBasePower, DEVICE_A, GPU_1, 300.0F }
     }));
     REQUIRE(gate.WaitEntered());
     if(completed)
@@ -845,7 +845,7 @@ TEST_CASE("Actuation - endpoint closure answers before callback cleanup", "[actu
     {
         CHECK(replacement.Announcement(0, storage)->knobs()->size() == 3);
         replacement.Send(RequestBody(102, {
-                                              { wire::KnobType_GPUPower, DEVICE_A, GPU_1, 100.0F }
+                                              { wire::KnobType_GPUBasePower, DEVICE_A, GPU_1, 100.0F }
         }));
         CHECK(replacement.Response(1, storage)->status() == wire::StatusCode_Ok);
     }
@@ -944,12 +944,12 @@ TEST_CASE("Actuation - C API registers knobs and reports callback status", "[act
     Bytes storage;
     CHECK(DescriptorsOf(*controller.Announcement(0, storage))
           == std::vector<Descriptor>{
-              { wire::KnobType_GPUPower, DEVICE_B, GPU_0 },
-              { wire::KnobType_GPUPower, DEVICE_B, GPU_1 }
+              { wire::KnobType_GPUBasePower, DEVICE_B, GPU_0 },
+              { wire::KnobType_GPUBasePower, DEVICE_B, GPU_1 }
     });
     controller.Send(RequestBody(5, {
-                                       { wire::KnobType_GPUPower, DEVICE_B, GPU_1, 75.0F },
-                                       { wire::KnobType_GPUPower, DEVICE_B, GPU_0, 50.0F }
+                                       { wire::KnobType_GPUBasePower, DEVICE_B, GPU_1, 75.0F },
+                                       { wire::KnobType_GPUBasePower, DEVICE_B, GPU_0, 50.0F }
     }));
     CHECK(StatusesOf(*controller.Response(1, storage)) == std::vector<wire::StatusCode>{ wire::StatusCode_InvalidValue, wire::StatusCode_InvalidValue });
 
@@ -999,13 +999,13 @@ TEST_CASE("Query - C API registers read-only knobs", "[actuation][query][tcp][c_
     Bytes storage;
     CHECK(controller.Announcement(0, storage)->knobs()->size() == 2);
     controller.Send(RequestBody(1, {
-                                       { wire::KnobType_GPUPower, DEVICE_B, GPU_0, 10.0F }
+                                       { wire::KnobType_GPUBasePower, DEVICE_B, GPU_0, 10.0F }
     }));
     CHECK(StatusesOf(*controller.Response(1, storage)) == std::vector<wire::StatusCode>{ wire::StatusCode_Unsupported });
     controller.Send(QueryBody(2,
                         {
-                            { wire::KnobType_GPUPower, DEVICE_B, GPU_1 },
-                            { wire::KnobType_GPUPower, DEVICE_B, GPU_0 }
+                            { wire::KnobType_GPUBasePower, DEVICE_B, GPU_1 },
+                            { wire::KnobType_GPUBasePower, DEVICE_B, GPU_0 }
     }),
         nst::PAYLOAD_TYPE_QUERY_REQUEST_V1);
     const auto *response = controller.QueryResponse(2, storage);
@@ -1055,8 +1055,8 @@ TEST_CASE("Actuation - disabling clears callbacks before re-enabling", "[actuati
     REQUIRE(nst_config_set_actuation_endpoint_url(nst.get(), url.c_str()) == NST_STATUS_OK);
     CHECK(DescriptorsOf(*controller->Announcement(0, storage)).empty());
     const Bytes request = RequestBody(1, {
-                                             { wire::KnobType_CPUPower, DEVICE_A, CPU_0, 100.0F },
-                                             { wire::KnobType_GPUPower, DEVICE_B, GPU_0, 200.0F }
+                                             { wire::KnobType_CPUPower,     DEVICE_A, CPU_0, 100.0F },
+                                             { wire::KnobType_GPUBasePower, DEVICE_B, GPU_0, 200.0F }
     });
     controller->Send(request);
     CHECK(StatusesOf(*controller->Response(1, storage)) == std::vector<wire::StatusCode>{ wire::StatusCode_InvalidKnob, wire::StatusCode_InvalidKnob });
@@ -1069,7 +1069,7 @@ TEST_CASE("Actuation - disabling clears callbacks before re-enabling", "[actuati
     REQUIRE(nst_device_set_power_knobs(gpu, NST_KNOB_GPU_POWER, &gpu_locator, 1, RecordCCall, &new_data) == NST_STATUS_OK);
     CHECK(DescriptorsOf(*controller->Announcement(2, storage))
           == std::vector<Descriptor>{
-              { wire::KnobType_GPUPower, DEVICE_B, GPU_0 }
+              { wire::KnobType_GPUBasePower, DEVICE_B, GPU_0 }
     });
     controller->Send(request);
     CHECK(StatusesOf(*controller->Response(3, storage)) == std::vector<wire::StatusCode>{ wire::StatusCode_InvalidKnob, wire::StatusCode_InvalidValue });

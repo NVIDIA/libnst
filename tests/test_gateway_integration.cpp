@@ -1703,7 +1703,7 @@ static std::vector<uint8_t> ActuationAnnouncementBody(const nst::actuation::v1::
     const wire::DeviceLocator cpu(device_urn, wire::UUID(0xC0C0C0C0C0C0C0C0ULL, 0xC0C0C0C0C0C0C0C0ULL), 0);
     const wire::DeviceLocator gpu(device_urn, wire::UUID(0xA0A0A0A0A0A0A0A0ULL, 0xA0A0A0A0A0A0A0A0ULL), 3);
     const std::vector<flatbuffers::Offset<wire::KnobDescriptor>> knobs{ wire::CreateKnobDescriptor(builder, wire::KnobType_CPUPower, &cpu),
-        wire::CreateKnobDescriptor(builder, wire::KnobType_GPUPower, &gpu) };
+        wire::CreateKnobDescriptor(builder, wire::KnobType_GPUBasePower, &gpu) };
     builder.Finish(wire::CreateActuationAnnouncementDirect(builder, &knobs));
     return std::vector<uint8_t>(builder.GetBufferPointer(), builder.GetBufferPointer() + builder.GetSize());
 }
@@ -1813,7 +1813,7 @@ TEST_CASE("Gateway forwards QUIC actuation requests to TCP hosts and completes t
 
     // Uuid only, index not set: the gateway fills in the index
     receiver.SendOnStream(nst::IANA_NVIDIA_ID, nst::PAYLOAD_TYPE_ACTUATION_REQUEST_V1,
-        ActuationRequestBody(8, wire::KnobType_GPUPower, wire::DeviceLocator(device_urn, wire::UUID(0xA0A0A0A0A0A0A0A0ULL, 0xA0A0A0A0A0A0A0A0ULL), std::numeric_limits<uint32_t>::max())));
+        ActuationRequestBody(8, wire::KnobType_GPUBasePower, wire::DeviceLocator(device_urn, wire::UUID(0xA0A0A0A0A0A0A0A0ULL, 0xA0A0A0A0A0A0A0A0ULL), std::numeric_limits<uint32_t>::max())));
     request = host_peer.WaitPayload(1);
     REQUIRE(request);
     CHECK(RequestedDevice(request->data).index() == 3);

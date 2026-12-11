@@ -57,7 +57,7 @@ struct QueryResponseBuilder;
 enum KnobType : uint16_t {
   KnobType_None = 0,
   KnobType_CPUPower = 1,
-  KnobType_GPUPower = 2,
+  KnobType_GPUBasePower = 2,
   KnobType_GPUWPS = 3,
   KnobType_FirmwareVersion = 4,
   KnobType_MIN = KnobType_None,
@@ -68,7 +68,7 @@ inline const KnobType (&EnumValuesKnobType())[5] {
   static const KnobType values[] = {
     KnobType_None,
     KnobType_CPUPower,
-    KnobType_GPUPower,
+    KnobType_GPUBasePower,
     KnobType_GPUWPS,
     KnobType_FirmwareVersion
   };
@@ -79,7 +79,7 @@ inline const char * const *EnumNamesKnobType() {
   static const char * const names[6] = {
     "None",
     "CPUPower",
-    "GPUPower",
+    "GPUBasePower",
     "GPUWPS",
     "FirmwareVersion",
     nullptr

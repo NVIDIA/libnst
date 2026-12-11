@@ -233,14 +233,14 @@ static std::optional<actuate::Options> parse_options(int argc, char *argv[])
         const std::string_view value = argv[index + 1];
         if(flag == "--cpu" || flag == "--gpu")
         {
-            const auto setting = parse_setting(flag == "--cpu" ? wire::KnobType_CPUPower : wire::KnobType_GPUPower, value);
+            const auto setting = parse_setting(flag == "--cpu" ? wire::KnobType_CPUPower : wire::KnobType_GPUBasePower, value);
             if(!setting)
                 return std::nullopt;
             options.settings.push_back(*setting);
         }
         else if(flag == "--query-cpu" || flag == "--query-gpu")
         {
-            const auto query = parse_locator(flag == "--query-cpu" ? wire::KnobType_CPUPower : wire::KnobType_GPUPower, value);
+            const auto query = parse_locator(flag == "--query-cpu" ? wire::KnobType_CPUPower : wire::KnobType_GPUBasePower, value);
             if(!query)
                 return std::nullopt;
             options.queries.push_back(*query);
