@@ -139,8 +139,10 @@ void Actuation::Apply(std::string endpoint_url, std::shared_ptr<const ActuationS
                 retired->Stop();
             _transport = std::move(created);
         }
+        // Connected peers know the current state, so an empty set is sent only to withdraw announced knobs
+        const bool announced = !_state->devices.empty();
         _state = std::move(state);
-        if(!replace)
+        if(!replace && (announced || !_state->devices.empty()))
         {
             for(const NetworkPeer &peer : _peers)
                 send_payload(*_transport, peer, PAYLOAD_TYPE_ACTUATION_ANNOUNCEMENT_V1, _state->announcement);
@@ -184,7 +186,9 @@ void Actuation::OnConnection(NetworkTransport &transport, const NetworkPeer &pee
         return;
     }
     _peers.push_back(peer);
-    send_payload(transport, peer, PAYLOAD_TYPE_ACTUATION_ANNOUNCEMENT_V1, _state->announcement);
+    // A new connection has no knobs yet, so an empty set would tell the peer nothing
+    if(!_state->devices.empty())
+        send_payload(transport, peer, PAYLOAD_TYPE_ACTUATION_ANNOUNCEMENT_V1, _state->announcement);
 }
 
 

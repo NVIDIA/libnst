@@ -90,8 +90,76 @@ AlignedPayloadView MakeAlignedPayloadView(const uint8_t *payload, std::size_t pa
     return view;
 }
 
+/// FlatBuffers verification accepts a union whose type is set but whose body is absent.
+template<typename Type>
+static bool missing_union_body(Type type, const void *body)
+{
+    return static_cast<int>(type) != 0 && body == nullptr;
+}
+
+
+static bool has_union_bodies(const protocol::Timeseries *ts)
+{
+    if(const auto *readings = ts->readings())
+    {
+        for(const auto *reading : *readings)
+        {
+            if(missing_union_body(reading->windows_type(), reading->windows()) || missing_union_body(reading->instances_type(), reading->instances()))
+                return false;
+        }
+    }
+    if(const auto *snapshots = ts->snapshots())
+    {
+        for(const auto *snapshot : *snapshots)
+        {
+            const auto *readings = snapshot->readings();
+            if(!readings)
+                continue;
+            for(const auto *reading : *readings)
+            {
+                if(missing_union_body(reading->value_type(), reading->value()))
+                    return false;
+            }
+        }
+    }
+    return true;
+}
+
+
+static bool has_union_bodies(const protocol::AggregateSystemReadings *aggregate)
+{
+    const auto *entries = aggregate->aggregate_readings();
+    if(!entries)
+        return true;
+    for(const auto *entry : *entries)
+    {
+        if(missing_union_body(entry->value_type(), entry->value()))
+            return false;
+        if(const auto *timeseries = entry->value_as_Timeseries(); timeseries && !has_union_bodies(timeseries))
+            return false;
+        if(const auto *nested = entry->value_as_AggregateSystemReadings(); nested && !has_union_bodies(nested))
+            return false;
+    }
+    return true;
+}
+
+
+static bool has_union_bodies(const protocol::SensorManifest *manifest)
+{
+    const auto *sensors = manifest->sensors();
+    if(!sensors)
+        return true;
+    for(const auto *sensor : *sensors)
+    {
+        if(missing_union_body(sensor->unit_type(), sensor->unit()))
+            return false;
+    }
+    return true;
+}
+
+
 /// Verify a FlatBuffer of type T inside an aligned view before rooting it.
-/// Return nullptr for empty or invalid input; a valid root borrows the view's storage.
+/// Return nullptr for empty or invalid input, including a union type without its body; a valid root borrows the view's storage.
 template<typename T>
 const T *VerifiedRoot(const AlignedPayloadView &view)
 {
@@ -100,7 +168,8 @@ const T *VerifiedRoot(const AlignedPayloadView &view)
     flatbuffers::Verifier verifier(view.data, view.size);
     if(!verifier.VerifyBuffer<T>(nullptr))
         return nullptr;
-    return flatbuffers::GetRoot<T>(view.data);
+    const auto *root = flatbuffers::GetRoot<T>(view.data);
+    return has_union_bodies(root) ? root : nullptr;
 }
 
 const protocol::Timeseries *verified_timeseries(const AlignedPayloadView &view)
@@ -467,7 +536,7 @@ std::string hex_preview(const uint8_t *p, size_t n)
 template<typename ArrayT>
 void print_window_array(const ArrayT *a, const char *type_label)
 {
-    const auto *items = a->items();
+    const auto *items = a ? a->items() : nullptr;
     if(!items || items->size() == 0)
     {
         std::cout << "    window: (none)\n";

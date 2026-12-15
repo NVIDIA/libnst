@@ -685,16 +685,51 @@ TEST_CASE("Actuation - announces on connect whatever the configuration order", "
         nst->SetConfig(ConfigKey::ACTUATION_ENDPOINT_URL, ActuationURL(reservation.port));
 
     Bytes storage;
-    const auto *announcement = controller.Announcement(0, storage);
-    // The channel may connect before the knobs are registered
-    if(endpoint_first && announcement->knobs()->size() == 0)
-        announcement = controller.Announcement(1, storage);
-    CHECK(DescriptorsOf(*announcement)
+    // A channel that connects before the knobs are registered announces nothing until they are
+    CHECK(DescriptorsOf(*controller.Announcement(0, storage))
           == std::vector<Descriptor>{
               { wire::KnobType_GPUBasePower, DEVICE_B, GPU_0 },
               { wire::KnobType_GPUBasePower, DEVICE_B, GPU_1 }
     });
     CHECK(std::get<std::string>(nst->GetConfig(ConfigKey::ACTUATION_ENDPOINT_URL)) == ActuationURL(reservation.port));
+}
+
+
+TEST_CASE("Actuation - announces an empty set only to withdraw knobs", "[actuation][tcp]")
+{
+    const auto reservation = nst::test::ReserveLoopbackPort();
+    Controller controller(reservation.port);
+    Recorder recorder;
+    auto nst = nst::Nst::Create();
+    nst::Device *device = nst->AddDevice(IANA_ID, 1, 1);
+    const std::string endpoint = ActuationURL(reservation.port);
+    nst->SetConfig(ConfigKey::ACTUATION_ENDPOINT_URL, endpoint);
+    const Bytes request = RequestBody(1, {
+                                             { wire::KnobType_CPUPower, DEVICE_A, CPU_0, 100.0F }
+    });
+    const std::vector<wire::StatusCode> invalid{ wire::StatusCode_InvalidKnob };
+
+    // Each response orders the payloads: an announcement sent before it would take its index
+    Bytes storage;
+    controller.Send(request);
+    CHECK(StatusesOf(*controller.Response(0, storage)) == invalid);
+    device->SetPowerKnobs(KnobType::CPU_POWER, {}, nullptr);
+    nst->SetConfig(ConfigKey::ACTUATION_ENDPOINT_URL, endpoint);
+    controller.Send(request);
+    CHECK(StatusesOf(*controller.Response(1, storage)) == invalid);
+
+    device->SetPowerKnobs(KnobType::CPU_POWER, { CPU_0 }, recorder.Callback(KnobType::CPU_POWER));
+    CHECK(DescriptorsOf(*controller.Announcement(2, storage))
+          == std::vector<Descriptor>{
+              { wire::KnobType_CPUPower, DEVICE_A, CPU_0 }
+    });
+    device->SetPowerKnobs(KnobType::CPU_POWER, {}, nullptr);
+    CHECK(DescriptorsOf(*controller.Announcement(3, storage)).empty());
+
+    device->SetPowerKnobs(KnobType::CPU_POWER, {}, nullptr);
+    controller.Send(request);
+    CHECK(StatusesOf(*controller.Response(4, storage)) == invalid);
+    CHECK(recorder.Calls().empty());
 }
 
 
@@ -1053,13 +1088,13 @@ TEST_CASE("Actuation - disabling clears callbacks before re-enabling", "[actuati
     controller.reset();
     controller = std::make_unique<Controller>(reservation.port);
     REQUIRE(nst_config_set_actuation_endpoint_url(nst.get(), url.c_str()) == NST_STATUS_OK);
-    CHECK(DescriptorsOf(*controller->Announcement(0, storage)).empty());
     const Bytes request = RequestBody(1, {
                                              { wire::KnobType_CPUPower,     DEVICE_A, CPU_0, 100.0F },
                                              { wire::KnobType_GPUBasePower, DEVICE_B, GPU_0, 200.0F }
     });
     controller->Send(request);
-    CHECK(StatusesOf(*controller->Response(1, storage)) == std::vector<wire::StatusCode>{ wire::StatusCode_InvalidKnob, wire::StatusCode_InvalidKnob });
+    // No knobs remain, so nothing is announced before the response
+    CHECK(StatusesOf(*controller->Response(0, storage)) == std::vector<wire::StatusCode>{ wire::StatusCode_InvalidKnob, wire::StatusCode_InvalidKnob });
     {
         // Keep the old data alive so a stale registration fails without dereferencing freed memory.
         std::scoped_lock lock(old_data.mutex);
@@ -1067,12 +1102,12 @@ TEST_CASE("Actuation - disabling clears callbacks before re-enabling", "[actuati
     }
 
     REQUIRE(nst_device_set_power_knobs(gpu, NST_KNOB_GPU_POWER, &gpu_locator, 1, RecordCCall, &new_data) == NST_STATUS_OK);
-    CHECK(DescriptorsOf(*controller->Announcement(2, storage))
+    CHECK(DescriptorsOf(*controller->Announcement(1, storage))
           == std::vector<Descriptor>{
               { wire::KnobType_GPUBasePower, DEVICE_B, GPU_0 }
     });
     controller->Send(request);
-    CHECK(StatusesOf(*controller->Response(3, storage)) == std::vector<wire::StatusCode>{ wire::StatusCode_InvalidKnob, wire::StatusCode_InvalidValue });
+    CHECK(StatusesOf(*controller->Response(2, storage)) == std::vector<wire::StatusCode>{ wire::StatusCode_InvalidKnob, wire::StatusCode_InvalidValue });
     {
         std::scoped_lock lock(new_data.mutex);
         CHECK(new_data.calls

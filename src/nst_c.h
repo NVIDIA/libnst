@@ -513,7 +513,8 @@ extern "C"
     /**
      * @brief Set the actuation control channel endpoint
      * @details The channel connects once the endpoint is non-empty and announces every device's
-     *          registered knobs on every connection. An empty string clears all knob registrations
+     *          registered knobs on every connection; with no knobs registered it announces nothing until
+     *          some are, or until withdrawing them. An empty string clears all knob registrations
      *          and disconnects, waiting for in-flight callbacks before returning. Register knobs again
      *          to use them after re-enabling.
      *          Clearing or replacing the endpoint attempts terminal responses before disconnecting,

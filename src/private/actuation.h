@@ -22,7 +22,7 @@ namespace nst
  * @class Actuation
  * @brief TCP actuation control channel of one Nst instance
  * @details Setters are serialized and publish an immutable ActuationState. The transport I/O thread
- *          announces that state on every connection and applies requests against a copy of it, so
+ *          announces a state with knobs on every connection and applies requests against a copy of it, so
  *          knob callbacks never run under a library mutex.
  */
 class Actuation
