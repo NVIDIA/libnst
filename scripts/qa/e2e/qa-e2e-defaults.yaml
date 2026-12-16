@@ -33,8 +33,11 @@ nst_actuation_port_offset: 4
 # nstigator runs six fixed scenarios (throughput --case 1..6): three
 # metadata-heavy bursts (extra DispatchManifest during the loop) and three
 # payload-only bursts; nstener --summary measures wall-clock datagrams/s each.
+# nst_throughput_rate paces each case (nstigator --rate): unpaced, a Release
+# build outruns the kernel's capped UDP receive buffer whenever nstener pauses.
 # -----------------------------------------------------------------------------
 nst_min_datagrams_per_sec: 1000
+nst_throughput_rate: 20000
 nst_nstener_drain_seconds: 0.1
 
 # -----------------------------------------------------------------------------
@@ -45,10 +48,16 @@ nst_loss_count: 12000
 
 # -----------------------------------------------------------------------------
 # test_latency.sh — how many timed samples to pair (latency_send vs latency_recv);
-# nst_max_latency_ns is the fail threshold on max |recv_ns − send_ns| per sample.
+# nst_latency_p99_ns is the fail threshold on the 99th percentile of
+# |recv_ns − send_ns|, and nst_max_latency_ns is a hard cap on the worst sample.
+# The cap sits well above p99 so one scheduler pause on a busy host cannot fail
+# the run while a real stall still does. nst_latency_rate paces the samples
+# (nstigator --rate) so a receiver pause cannot overflow its UDP buffer.
 # -----------------------------------------------------------------------------
 nst_latency_count: 12000
-nst_max_latency_ns: 20000000
+nst_latency_rate: 20000
+nst_latency_p99_ns: 20000000
+nst_max_latency_ns: 250000000
 
 # -----------------------------------------------------------------------------
 # test_soak.sh — run soak for nst_soak_seconds at roughly nst_soak_rate

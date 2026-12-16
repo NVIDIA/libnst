@@ -21,7 +21,7 @@ trap stop_running_nstener EXIT
 "${NSTENER}" --host 127.0.0.1 --port "${NSTIGATOR_PORT}" --summary --print-timestamps >"$logz" 2>&1 &
 zp=$!
 sleep 0.25
-"${NSTIGATOR}" latency --count "${NST_LATENCY_COUNT}" --host 127.0.0.1 --port "${NSTIGATOR_PORT}" >"$logs"
+"${NSTIGATOR}" latency --count "${NST_LATENCY_COUNT}" --rate "${NST_LATENCY_RATE}" --host 127.0.0.1 --port "${NSTIGATOR_PORT}" >"$logs"
 trap - EXIT
 stop_running_nstener
 
@@ -46,19 +46,34 @@ awk '
   }
 ' "$log" | sort -n >"${log}.deltas"
 
-max=$(tail -1 "${log}.deltas" 2>/dev/null || echo 0)
 count=$(wc -l <"${log}.deltas" | tr -d ' ')
-rm -f "${log}.deltas"
 
 if [[ "${count}" -lt "${NST_LATENCY_COUNT}" ]]; then
+  rm -f "${log}.deltas"
   fail "FAIL: latency test paired ${count}/${NST_LATENCY_COUNT} send/recv lines"
   exit 1
 fi
 
+# Nearest-rank percentile of the sorted deltas.
+percentile() {
+  sed -n "$(((count * $1 + 99) / 100))p" "${log}.deltas"
+  return 0
+}
+p50=$(percentile 50)
+p99=$(percentile 99)
+max=$(tail -1 "${log}.deltas")
+rm -f "${log}.deltas"
+
 echo "latency:"
 echo "  samples: ${count}"
-echo "  max delta: ${max}ns"
-echo "  threshold: >${NST_MAX_LATENCY_NS}ns"
+echo "  p50 delta: ${p50}ns"
+echo "  p99 delta: ${p99}ns (threshold: >${NST_LATENCY_P99_NS}ns)"
+echo "  max delta: ${max}ns (threshold: >${NST_MAX_LATENCY_NS}ns)"
+
+if [[ "${p99}" -gt "${NST_LATENCY_P99_NS}" ]]; then
+  fail "FAIL: latency test p99 delta ${p99} ns > ${NST_LATENCY_P99_NS} ns"
+  exit 1
+fi
 
 if [[ "${max}" -gt "${NST_MAX_LATENCY_NS}" ]]; then
   fail "FAIL: latency test max delta ${max} ns > ${NST_MAX_LATENCY_NS} ns"

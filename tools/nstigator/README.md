@@ -38,9 +38,11 @@ Modes:
 
 - `correctness` - print a correctness summary
 - `burst` - run a timed burst (optionally paced with `--rate` dispatches/s)
-- `throughput` - run a timed burst with throughput (`--case 1..6`)
+- `throughput` - run a timed burst with throughput (`--case 1..6`, optionally
+  paced with `--rate` dispatches/s)
 - `negative` - send malformed UDP probes
-- `latency` - run a timed burst emitting `latency_send` lines
+- `latency` - run a timed burst emitting `latency_send` lines (optionally
+  paced with `--rate` dispatches/s)
 - `soak` - run a timed soak
 - `devices` - two devices sharing the signed sensor IDs `0`, `-1`,
   `INT32_MIN`, and `INT32_MAX`, an interval-mode reading, a partial manifest

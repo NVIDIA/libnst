@@ -27,31 +27,6 @@ namespace
 
 using GatewayPtr = std::unique_ptr<nst_gateway_t, decltype(&nst_gateway_destroy)>;
 
-class SignalMask
-{
-public:
-    explicit SignalMask(const sigset_t &signals)
-    {
-        const int status = pthread_sigmask(SIG_BLOCK, &signals, &_previous);
-        if(status != 0)
-            throw std::system_error(status, std::generic_category(), "failed to block SIGINT");
-        _active = true;
-    }
-
-    ~SignalMask()
-    {
-        if(_active)
-            static_cast<void>(pthread_sigmask(SIG_SETMASK, &_previous, nullptr));
-    }
-
-    SignalMask(const SignalMask &) = delete;
-    SignalMask &operator=(const SignalMask &) = delete;
-
-private:
-    sigset_t _previous{};
-    bool _active = false;
-};
-
 void debug_log(void *, char const *message)
 {
     try
@@ -234,7 +209,10 @@ int run(const nst::gateway_cli::Config &config)
     sigset_t interrupt_set;
     sigemptyset(&interrupt_set);
     sigaddset(&interrupt_set, SIGINT);
-    SignalMask signal_mask(interrupt_set);
+    // SIGINT stays blocked until exit: a second one, such as timeout(1) signaling both the child and its
+    // process group, would otherwise reach the default action while the stopped gateway is destroyed.
+    if(const int mask_status = pthread_sigmask(SIG_BLOCK, &interrupt_set, nullptr); mask_status != 0)
+        throw std::system_error(mask_status, std::generic_category(), "failed to block SIGINT");
 
     status = nst_gateway_start(gateway.get());
     if(status != NST_GATEWAY_STATUS_OK)
