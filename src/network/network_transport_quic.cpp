@@ -980,38 +980,40 @@ void NetworkTransportQUIC::Start()
 }
 
 
-void NetworkTransportQUIC::RequestStop(std::vector<HQUIC> &connections, HQUIC &listener)
+// Resumes after previous; connections added once stop is requested are shut down by the code that adds them.
+HQUIC NetworkTransportQUIC::RequestStop(HQUIC &listener, HQUIC previous)
 {
     std::scoped_lock lock(_mutex);
     _stopRequested = true;
     if(_api == nullptr)
-        return;
+        return nullptr;
     if(!_listenerStopped && _listener != nullptr)
     {
         listener = _listener;
         _listenerStopped = true;
     }
-    for(const auto &[handle, connection] : _connections)
+    for(auto entry = previous == nullptr ? _connections.begin() : _connections.upper_bound(previous); entry != _connections.end(); ++entry)
     {
-        Connection &state = *connection;
+        Connection &state = *entry->second;
         if(!state.accepted || state.stop_sent || state.close_when_idle || state.shutdown_complete)
             continue;
         state.stop_sent = true;
         state.sends += 1;
-        connections.push_back(handle);
+        return entry->first;
     }
+    return nullptr;
 }
 
 
+// Runs from the destructor, so it takes one connection per pass instead of allocating a list.
 void NetworkTransportQUIC::Stop()
 {
-    std::vector<HQUIC> connections;
     HQUIC listener = nullptr;
-    RequestStop(connections, listener);
+    HQUIC connection = RequestStop(listener, nullptr);
     _condition.notify_all();
     if(listener != nullptr)
         _api->ListenerStop(listener);
-    for(HQUIC connection : connections)
+    for(; connection != nullptr; connection = RequestStop(listener, connection))
     {
         _api->ConnectionShutdown(connection, QUIC_CONNECTION_SHUTDOWN_FLAG_SILENT, 0);
         EndSend(connection);

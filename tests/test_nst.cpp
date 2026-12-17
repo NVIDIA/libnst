@@ -101,14 +101,14 @@ protected:
     {
         if(peer != nullptr)
             return false;
-        _state->send_attempts.fetch_add(1, std::memory_order_relaxed);
-        const int sends_in_progress = _state->sends_in_progress.fetch_add(1, std::memory_order_relaxed) + 1;
-        int observed_maximum = _state->maximum_concurrent_sends.load(std::memory_order_relaxed);
-        while(sends_in_progress > observed_maximum && !_state->maximum_concurrent_sends.compare_exchange_weak(observed_maximum, sends_in_progress, std::memory_order_relaxed))
+        _state->send_attempts.fetch_add(1);
+        const int sends_in_progress = _state->sends_in_progress.fetch_add(1) + 1;
+        int observed_maximum = _state->maximum_concurrent_sends.load();
+        while(sends_in_progress > observed_maximum && !_state->maximum_concurrent_sends.compare_exchange_weak(observed_maximum, sends_in_progress))
         {
         }
 
-        const auto finish_send = [this] { _state->sends_in_progress.fetch_sub(1, std::memory_order_relaxed); };
+        const auto finish_send = [this] { _state->sends_in_progress.fetch_sub(1); };
         if(_state->send_delay.count() > 0)
             std::this_thread::sleep_for(_state->send_delay);
         if(_state->send_exception)
@@ -121,7 +121,7 @@ protected:
             _state->packets.emplace_back();
         else
             _state->packets.emplace_back(data, data + size);
-        _state->successful_sends.fetch_add(1, std::memory_order_relaxed);
+        _state->successful_sends.fetch_add(1);
         finish_send();
         return true;
     }
@@ -217,7 +217,7 @@ uint64_t get_current_timestamp_ms()
 
 extern "C" ssize_t sendto(int socket, const void *message, size_t length, int flags, const struct sockaddr *dest_addr, socklen_t dest_len)
 {
-    if(short_next_send.exchange(false, std::memory_order_relaxed))
+    if(short_next_send.exchange(false))
         return length == 0 ? 0 : static_cast<ssize_t>(length - 1);
 
     return static_cast<ssize_t>(syscall(SYS_sendto, socket, message, length, flags, dest_addr, dest_len));
@@ -415,12 +415,12 @@ class ShortSendGuard
 public:
     ShortSendGuard()
     {
-        short_next_send.store(true, std::memory_order_relaxed);
+        short_next_send.store(true);
     }
 
     ~ShortSendGuard()
     {
-        short_next_send.store(false, std::memory_order_relaxed);
+        short_next_send.store(false);
     }
 };
 

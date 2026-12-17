@@ -34,7 +34,7 @@ static std::atomic<bool> g_nstigator_stop = false;
 
 static void nstigator_on_signal(int)
 {
-    g_nstigator_stop.store(true, std::memory_order_relaxed);
+    g_nstigator_stop.store(true);
 }
 
 namespace
@@ -955,7 +955,7 @@ void run_actuation(const app_config &cfg)
     nst->SetConfig(nst::ConfigKey::ACTUATION_ENDPOINT_URL, endpoint_url(cfg, "tcp"));
     std::cout << fmt::format("nstigator_actuation_ready device_id={}\n", cfg.device_id) << std::flush;
     const auto end = std::chrono::steady_clock::now() + std::chrono::seconds(cfg.soak_seconds);
-    while(!g_nstigator_stop.load(std::memory_order_relaxed) && std::chrono::steady_clock::now() < end)
+    while(!g_nstigator_stop.load() && std::chrono::steady_clock::now() < end)
         std::this_thread::sleep_for(std::chrono::milliseconds(50));
 }
 

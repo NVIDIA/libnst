@@ -259,15 +259,13 @@ void NetworkTransportUDP::ReceiveOne(size_t socket_index)
 
     // Count every received UDP datagram, including zero-length and rejected containers.
 #ifdef NST_ENABLE_STATISTICS
-    if(_statistics != nullptr)
-        _statistics->Add(NST_STATISTICS_TOTAL_DATAGRAMS);
+    AddStatisticsCounter(NST_STATISTICS_TOTAL_DATAGRAMS);
 #endif
     const auto size = static_cast<size_t>(received);
     if(!IsContainer(data, size))
     {
 #ifdef NST_ENABLE_STATISTICS
-        if(_statistics != nullptr)
-            _statistics->Add(NST_STATISTICS_INVALID_DATAGRAMS);
+        AddStatisticsCounter(NST_STATISTICS_INVALID_DATAGRAMS);
 #endif
         if(_handlers.log)
             _handlers.log("UDP " + socket.description + " dropped a datagram that is not a NST container");

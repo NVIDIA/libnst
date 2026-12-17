@@ -171,8 +171,6 @@ private:
     std::vector<uint8_t> _container; ///< empty, or the container header followed by buffered payload records
 
 #ifdef NST_ENABLE_STATISTICS
-
-protected:
     Statistics *_statistics = nullptr;
 #endif
 };

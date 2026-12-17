@@ -22,23 +22,23 @@ public:
 
     void Add(StatisticsCounter counter, uint64_t value = 1)
     {
-        _counters[static_cast<size_t>(counter)].fetch_add(value, std::memory_order_relaxed);
+        _counters[static_cast<size_t>(counter)].fetch_add(value);
     }
 
     uint64_t Get(StatisticsCounter counter) const
     {
-        return _counters[static_cast<size_t>(counter)].load(std::memory_order_relaxed);
+        return _counters[static_cast<size_t>(counter)].load();
     }
 
     void Reset(StatisticsCounter counter)
     {
-        _counters[static_cast<size_t>(counter)].exchange(0, std::memory_order_relaxed);
+        _counters[static_cast<size_t>(counter)].exchange(0);
     }
 
     void Reset()
     {
         for(auto &counter : _counters)
-            counter.exchange(0, std::memory_order_relaxed);
+            counter.exchange(0);
     }
 
     void RecordSend(bool accepted, uint64_t size)

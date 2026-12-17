@@ -281,8 +281,7 @@ public:
                 {
             // Each accepted connection header starts one TCP container, including reconnects.
 #ifdef NST_ENABLE_STATISTICS
-                    if(transport._statistics != nullptr)
-                        transport._statistics->Add(NST_STATISTICS_TOTAL_DATAGRAMS);
+                    transport.AddStatisticsCounter(NST_STATISTICS_TOTAL_DATAGRAMS);
 #endif
                     _established.store(true);
                     transport.Establish(_id);

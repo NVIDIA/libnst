@@ -27,21 +27,21 @@ PollLoop::~PollLoop()
 
 void PollLoop::Start()
 {
-    if(mRunning.exchange(true, std::memory_order_acq_rel))
+    if(mRunning.exchange(true))
     {
         return;
     }
-    mStop.store(false, std::memory_order_relaxed);
+    mStop.store(false);
     mThread = std::thread(&PollLoop::Run, this);
 }
 
 void PollLoop::Stop()
 {
-    if(!mRunning.exchange(false, std::memory_order_acq_rel))
+    if(!mRunning.exchange(false))
     {
         return;
     }
-    mStop.store(true, std::memory_order_relaxed);
+    mStop.store(true);
     if(mThread.joinable())
     {
         mThread.join();
@@ -104,7 +104,7 @@ void PollLoop::Run()
 {
     LogInfo("Poll loop started");
     auto nextDispatchAt = std::chrono::steady_clock::now() + mDispatchInterval;
-    while(!mStop.load(std::memory_order_relaxed))
+    while(!mStop.load())
     {
         SamplePass();
         if(std::chrono::steady_clock::now() >= nextDispatchAt)
@@ -120,7 +120,7 @@ void PollLoop::Run()
         // final slice is clamped by the deadline; a non-positive slice yields a
         // no-op sleep_for).
         const auto deadline = std::chrono::steady_clock::now() + mPollInterval;
-        while(!mStop.load(std::memory_order_relaxed) && std::chrono::steady_clock::now() < deadline)
+        while(!mStop.load() && std::chrono::steady_clock::now() < deadline)
         {
             const auto remaining = deadline - std::chrono::steady_clock::now();
             const auto slice = std::min<std::chrono::steady_clock::duration>(remaining, std::chrono::milliseconds(50));

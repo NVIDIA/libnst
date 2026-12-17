@@ -43,7 +43,7 @@ public:
     // Non-blocking: true once Start() was called and the thread is running.
     bool IsRunning() const noexcept
     {
-        return mRunning.load(std::memory_order_relaxed);
+        return mRunning.load();
     }
 
     // Test seam: run a single sample+publish+dispatch pass synchronously without

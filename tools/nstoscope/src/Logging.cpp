@@ -54,12 +54,12 @@ std::string ToLower(std::string_view s)
 
 void SetLogLevel(LogLevel level)
 {
-    LogLevelState().store(level, std::memory_order_relaxed);
+    LogLevelState().store(level);
 }
 
 LogLevel GetLogLevel()
 {
-    return LogLevelState().load(std::memory_order_relaxed);
+    return LogLevelState().load();
 }
 
 bool IsLogLevelEnabled(LogLevel level)

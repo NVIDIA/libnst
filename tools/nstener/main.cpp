@@ -32,7 +32,7 @@ static std::atomic<bool> g_nstener_stop = false;
 /// Request shutdown using only lock-free atomic access, including on worker threads.
 static void nstener_on_sigint(int)
 {
-    g_nstener_stop.store(true, std::memory_order_relaxed);
+    g_nstener_stop.store(true);
 }
 
 
@@ -464,7 +464,7 @@ void run_receiver(const std::string &uri, const output_options &out, counters &c
     // Bind statistics before starting workers, and keep their owner alive through Join.
     auto transport = NetworkTransport::Create(uri, std::move(handlers));
     transport->SetStatistics(counts);
-    g_nstener_stop.store(false, std::memory_order_relaxed);
+    g_nstener_stop.store(false);
     std::signal(SIGINT, nstener_on_sigint);
     transport->Start();
     {
@@ -476,7 +476,7 @@ void run_receiver(const std::string &uri, const output_options &out, counters &c
     {
         // Poll the signal-safe flag while worker errors wake this wait immediately.
         std::unique_lock lock(failureMutex);
-        while(!g_nstener_stop.load(std::memory_order_relaxed) && !failure)
+        while(!g_nstener_stop.load() && !failure)
             failureReady.wait_for(lock, std::chrono::milliseconds(100));
     }
     // Drain callbacks before reporting errors or reading final statistics.

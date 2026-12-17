@@ -152,7 +152,7 @@ private:
     void Retire(HQUIC connection);
     void Forget(HQUIC connection);
     void Log(const std::string &message) const;
-    void RequestStop(std::vector<HQUIC> &connections, HQUIC &listener);
+    HQUIC RequestStop(HQUIC &listener, HQUIC previous);
     bool StopRequested() const;
 
     // cpp:S5008: MsQuic callbacks require an opaque context pointer.
