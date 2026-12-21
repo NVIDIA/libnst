@@ -30,11 +30,12 @@ void ReadingP::AddWindowReading(const WindowReading &window_reading)
     }
 
     std::scoped_lock lock(_device->_nst->_state_mutex);
+    _device->MarkPendingLocked(this);
     _windowReadings.push_back(window_reading);
     bool packet_fits;
     try
     {
-        packet_fits = _device->_nst->PacketFitsTransportLocked();
+        packet_fits = _device->_nst->PacketFitsTransportLocked(_device);
     }
     catch(...)
     {
@@ -45,10 +46,12 @@ void ReadingP::AddWindowReading(const WindowReading &window_reading)
     {
         _windowReadings.pop_back();
         _device->_nst->PrepareForOverflowCandidateLocked();
+        // A dispatch empties the list of pending readings
+        _device->MarkPendingLocked(this);
         _windowReadings.push_back(window_reading);
         try
         {
-            packet_fits = _device->_nst->PacketFitsTransportLocked();
+            packet_fits = _device->_nst->PacketFitsTransportLocked(_device);
         }
         catch(...)
         {
@@ -89,6 +92,7 @@ template<typename T>
 void ReadingP::AddValueLocked(const T &value, uint64_t current_ts, uint64_t candidate_start_ms, uint64_t prior_start_ms)
 {
     auto &values = std::get<Values<T>>(_values);
+    _device->MarkPendingLocked(this);
     if(_intervalMs > 0 && _startMs == 0)
         _startMs = candidate_start_ms;
     values.emplace_back(current_ts, value);
@@ -96,7 +100,7 @@ void ReadingP::AddValueLocked(const T &value, uint64_t current_ts, uint64_t cand
     bool packet_fits;
     try
     {
-        packet_fits = _device->_nst->PacketFitsTransportLocked();
+        packet_fits = _device->_nst->PacketFitsTransportLocked(_device);
     }
     catch(...)
     {
@@ -109,12 +113,14 @@ void ReadingP::AddValueLocked(const T &value, uint64_t current_ts, uint64_t cand
         values.pop_back();
         _startMs = prior_start_ms;
         _device->_nst->PrepareForOverflowCandidateLocked();
+        // A dispatch empties the list of pending readings
+        _device->MarkPendingLocked(this);
         if(_intervalMs > 0)
             _startMs = candidate_start_ms;
         values.emplace_back(current_ts, value);
         try
         {
-            packet_fits = _device->_nst->PacketFitsTransportLocked();
+            packet_fits = _device->_nst->PacketFitsTransportLocked(_device);
         }
         catch(...)
         {

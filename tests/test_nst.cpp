@@ -255,6 +255,98 @@ public:
         return capture->packet;
     }
 
+    // Devices the next dispatch visits, in visiting order.
+    static std::vector<const Device *> PendingDevices(Nst *nst)
+    {
+        auto *p = static_cast<NstP *>(nst);
+        std::scoped_lock lock(p->_state_mutex);
+        return std::vector<const Device *>(p->_pending_devices.begin(), p->_pending_devices.end());
+    }
+
+    // The Timeseries payload of a device, built from every reading and snapshot it owns; empty when
+    // nothing is buffered. Does not use what the library tracks about buffered values.
+    static std::vector<uint8_t> ReferencePayload(const DeviceP &device)
+    {
+        flatbuffers::FlatBufferBuilder builder;
+        std::vector<flatbuffers::Offset<nst::protocol::Reading>> reading_offsets;
+        for(const auto &reading : device._readings)
+        {
+            if(!reading->IsEmpty())
+                reading_offsets.push_back(reading->BuildFB(builder));
+        }
+        std::vector<flatbuffers::Offset<nst::protocol::Snapshot>> snapshot_offsets;
+        const auto readings = builder.CreateVector(reading_offsets);
+        for(const auto &snapshot : device._snapshots)
+        {
+            if(!snapshot->IsEmpty())
+                snapshot_offsets.push_back(snapshot->BuildFB(builder));
+        }
+        if(reading_offsets.empty() && snapshot_offsets.empty())
+            return {};
+        flatbuffers::Offset<flatbuffers::Vector<flatbuffers::Offset<nst::protocol::Snapshot>>> snapshots = 0;
+        if(!snapshot_offsets.empty())
+            snapshots = builder.CreateVector(snapshot_offsets);
+        const nst::protocol::Namespace device_namespace(device._urn.iana_id, device._urn.schema_id);
+        const nst::protocol::DeviceURN device_urn(device_namespace, device._urn.device_id);
+        builder.Finish(nst::protocol::CreateTimeseries(builder, &device_urn, readings, snapshots));
+        return std::vector<uint8_t>(builder.GetBufferPointer(), builder.GetBufferPointer() + builder.GetSize());
+    }
+
+    // Readings the next build of the device visits, in visiting order, each as its position among
+    // the readings of the device.
+    static std::vector<size_t> PendingReadings(Nst *nst, Device *device)
+    {
+        auto *p = static_cast<NstP *>(nst);
+        std::scoped_lock lock(p->_state_mutex);
+        const auto &readings = static_cast<DeviceP *>(device)->_readings;
+        std::vector<size_t> positions;
+        for(const auto *pending : static_cast<DeviceP *>(device)->_pending_readings)
+        {
+            const auto found = std::find_if(readings.begin(), readings.end(), [pending](const std::unique_ptr<ReadingP> &reading) { return reading.get() == pending; });
+            positions.push_back(static_cast<size_t>(found - readings.begin()));
+        }
+        return positions;
+    }
+
+    // Devices that keep a payload, and those among them whose payload differs from one built anew.
+    struct KeptPayloads
+    {
+        size_t kept = 0;
+        size_t stale = 0;
+    };
+
+    static KeptPayloads CheckKeptPayloads(Nst *nst)
+    {
+        auto *p = static_cast<NstP *>(nst);
+        std::scoped_lock lock(p->_state_mutex);
+        KeptPayloads result;
+        for(const auto &device : p->_devices)
+        {
+            if(!device->_payload_valid)
+                continue;
+            ++result.kept;
+            if(device->_payload != ReferencePayload(*device))
+                ++result.stale;
+        }
+        return result;
+    }
+
+    // Times the worker was asked to wake because a deadline changed.
+    static uint64_t WorkerWakeups(Nst *nst)
+    {
+        auto *p = static_cast<NstP *>(nst);
+        std::scoped_lock lock(p->_state_mutex);
+        return p->_worker_wakeups;
+    }
+
+    // The deadline the worker thread sleeps towards; empty while it runs or waits without one.
+    static std::optional<std::chrono::steady_clock::time_point> WorkerSleepDeadline(Nst *nst)
+    {
+        auto *p = static_cast<NstP *>(nst);
+        std::scoped_lock lock(p->_state_mutex);
+        return p->_worker_sleep_deadline;
+    }
+
     static void CallBuildSensorManifestFB(Nst *)
     {
         flatbuffers::FlatBufferBuilder builder(256);
@@ -5325,6 +5417,822 @@ public:
 private:
     std::vector<uint64_t> _storage;
 };
+}
+
+static uint64_t packed_device_id(uint64_t device_id)
+{
+    return make_device_urn(kTestDeviceIanaId, kTestDeviceSchemaId, device_id).device_id;
+}
+
+// Packed device_id of each timeseries payload in a packet, in packet order.
+static std::vector<uint64_t> timeseries_device_ids(const std::vector<uint8_t> &packet)
+{
+    std::vector<uint64_t> device_ids;
+    for(const auto &payload : parse_payloads(packet))
+    {
+        REQUIRE(payload.header.iana_id == IANA_OCP_ID);
+        REQUIRE(payload.header.payload_type_id == PAYLOAD_TYPE_TIMESERIES_V1);
+        device_ids.push_back(flatbuffers::GetRoot<nst::protocol::Timeseries>(payload.data)->device_uuidv8()->device_id());
+    }
+    return device_ids;
+}
+
+TEST_CASE("Pending devices - idle devices do not change the packet", "[nst][device][pending]")
+{
+    // Builds the same telemetry on two devices, with idle devices registered before, between and after them.
+    const auto build_packet = [](size_t idle_devices, bool aggregate)
+    {
+        NstTestFixture fixture(use_fake_transport);
+        fixture.nst->SetConfig(ConfigKey::ACTIVE, true);
+        fixture.nst->SetConfig(ConfigKey::ENDPOINT_URL, std::string("fake://pending-idle"));
+        if(aggregate)
+            fixture.nst->SetConfig(ConfigKey::SYSTEM_UUID, std::optional<SystemUUID>{
+                                                               SystemUUID{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16 }
+            });
+
+        uint64_t idle_device_id = 100;
+        const auto add_idle_devices = [&]
+        {
+            for(size_t i = 0; i < idle_devices; ++i)
+            {
+                Device *idle = fixture.nst->AddDevice(kTestDeviceIanaId, kTestDeviceSchemaId, idle_device_id++);
+                idle->AcquireReading(1, Nst::Precision::INT32);
+                idle->AcquireSnapshot();
+            }
+        };
+        add_idle_devices();
+        Device *first = fixture.nst->AddDevice(kTestDeviceIanaId, kTestDeviceSchemaId, 2);
+        add_idle_devices();
+        Device *second = fixture.nst->AddDevice(kTestDeviceIanaId, kTestDeviceSchemaId, 3);
+        add_idle_devices();
+        Reading *first_reading = first->AcquireReading(-5, Nst::Precision::INT32);
+        Reading *second_reading = second->AcquireReading(7, Nst::Precision::INT32);
+
+        // One timestamp for the snapshot and one per added value, so every build is byte-identical
+        TimestampOverrideGuard timestamps{ 1000, 1001, 1002, 1003 };
+        Snapshot *snapshot = first->AcquireSnapshot();
+        second_reading->AddValue(static_cast<int32_t>(22));
+        first_reading->AddValue(static_cast<int32_t>(11));
+        snapshot->AddValue(3, static_cast<int32_t>(33));
+        second_reading->AddWindowReading(WindowReading{ .start_ms = 1, .end_ms = 2, .nsamples = 1, .min = 1, .max = 1, .average = 1 });
+        first_reading->AddValue(static_cast<int32_t>(12));
+
+        REQUIRE(fixture.nst->Dispatch());
+        REQUIRE(fixture.fake_transport->packets.size() == 1);
+        REQUIRE_FALSE(fixture.nst->Dispatch());
+        return fixture.fake_transport->packets[0];
+    };
+
+    SECTION("one payload per device")
+    {
+        const auto reference = build_packet(0, false);
+        CHECK(timeseries_device_ids(reference) == std::vector<uint64_t>{ packed_device_id(2), packed_device_id(3) });
+        CHECK(build_packet(1, false) == reference);
+        CHECK(build_packet(40, false) == reference);
+    }
+
+    SECTION("aggregate payload")
+    {
+        const auto reference = build_packet(0, true);
+        AggregateView view(reference);
+        REQUIRE(view.root->aggregate_readings()->size() == 2);
+        CHECK(view.root->aggregate_readings()->Get(0)->value_as_Timeseries()->device_uuidv8()->device_id() == packed_device_id(2));
+        CHECK(view.root->aggregate_readings()->Get(1)->value_as_Timeseries()->device_uuidv8()->device_id() == packed_device_id(3));
+        CHECK(build_packet(1, true) == reference);
+        CHECK(build_packet(40, true) == reference);
+    }
+}
+
+TEST_CASE("Pending devices - every buffering path lists its device", "[nst][device][pending]")
+{
+    NstTestFixture fixture(use_fake_transport);
+    fixture.nst->SetConfig(ConfigKey::ACTIVE, true);
+    fixture.nst->SetConfig(ConfigKey::ENDPOINT_URL, std::string("fake://pending-paths"));
+    Device *target = fixture.nst->AddDevice(kTestDeviceIanaId, kTestDeviceSchemaId, 2);
+    fixture.nst->AddDevice(kTestDeviceIanaId, kTestDeviceSchemaId, 3);
+    Reading *reading = target->AcquireReading(1, Nst::Precision::INT32);
+    Snapshot *snapshot = target->AcquireSnapshot();
+    REQUIRE(NstUnitTest::PendingDevices(fixture.nst).empty());
+
+    SECTION("reading value")
+    {
+        reading->AddValue(static_cast<int32_t>(1));
+    }
+
+    SECTION("window reading")
+    {
+        reading->AddWindowReading(WindowReading{ .start_ms = 1, .end_ms = 2, .nsamples = 1, .min = 1, .max = 1, .average = 1 });
+    }
+
+    SECTION("snapshot value")
+    {
+        snapshot->AddValue(1, static_cast<int32_t>(1));
+    }
+
+    CHECK(NstUnitTest::PendingDevices(fixture.nst) == std::vector<const Device *>{ target });
+    REQUIRE(fixture.nst->Dispatch());
+    REQUIRE(fixture.fake_transport->packets.size() == 1);
+    CHECK(timeseries_device_ids(fixture.fake_transport->packets[0]) == std::vector<uint64_t>{ packed_device_id(2) });
+
+    // The dispatch emptied the list, so there is nothing left to send
+    CHECK(NstUnitTest::PendingDevices(fixture.nst).empty());
+    CHECK_FALSE(fixture.nst->Dispatch());
+    CHECK(fixture.fake_transport->packets.size() == 1);
+}
+
+TEST_CASE("Pending devices - packets keep the order of the device list", "[nst][device][pending]")
+{
+    NstTestFixture fixture(use_fake_transport);
+    fixture.nst->SetConfig(ConfigKey::ACTIVE, true);
+    fixture.nst->SetConfig(ConfigKey::ENDPOINT_URL, std::string("fake://pending-order"));
+    Device *second = fixture.nst->AddDevice(kTestDeviceIanaId, kTestDeviceSchemaId, 2);
+    Device *third = fixture.nst->AddDevice(kTestDeviceIanaId, kTestDeviceSchemaId, 3);
+    Reading *first_reading = fixture.device->AcquireReading(1, Nst::Precision::INT32);
+    Reading *second_reading = second->AcquireReading(1, Nst::Precision::INT32);
+    Snapshot *third_snapshot = third->AcquireSnapshot();
+
+    // Touched in reverse creation order, with the middle device left idle
+    third_snapshot->AddValue(1, static_cast<int32_t>(3));
+    first_reading->AddValue(static_cast<int32_t>(1));
+    CHECK(NstUnitTest::PendingDevices(fixture.nst) == std::vector<const Device *>{ fixture.device, third });
+    REQUIRE(fixture.nst->Dispatch());
+    CHECK(timeseries_device_ids(fixture.fake_transport->packets.back()) == std::vector<uint64_t>{ packed_device_id(kTestDeviceId), packed_device_id(3) });
+
+    // A dispatched device is listed again by its next value, and only the touched devices are sent
+    second_reading->AddValue(static_cast<int32_t>(2));
+    CHECK(NstUnitTest::PendingDevices(fixture.nst) == std::vector<const Device *>{ second });
+    REQUIRE(fixture.nst->Dispatch());
+    CHECK(timeseries_device_ids(fixture.fake_transport->packets.back()) == std::vector<uint64_t>{ packed_device_id(2) });
+
+    third_snapshot->AddValue(1, static_cast<int32_t>(4));
+    second_reading->AddValue(static_cast<int32_t>(5));
+    first_reading->AddValue(static_cast<int32_t>(6));
+    first_reading->AddValue(static_cast<int32_t>(7));
+    CHECK(NstUnitTest::PendingDevices(fixture.nst) == std::vector<const Device *>{ fixture.device, second, third });
+    REQUIRE(fixture.nst->Dispatch());
+    REQUIRE(fixture.fake_transport->packets.size() == 3);
+    const auto payloads = parse_payloads(fixture.fake_transport->packets.back());
+    CHECK(timeseries_device_ids(fixture.fake_transport->packets.back()) == std::vector<uint64_t>{ packed_device_id(kTestDeviceId), packed_device_id(2), packed_device_id(3) });
+    const auto *first_payload = flatbuffers::GetRoot<nst::protocol::Timeseries>(payloads[0].data);
+    size_t first_value_count = 0;
+    for(const auto *item : *first_payload->readings()->Get(0)->instances_as_InstanceReadingsArrayInt32()->items())
+        first_value_count += item->values()->size();
+    CHECK(first_value_count == 2);
+    CHECK_FALSE(fixture.nst->Dispatch());
+}
+
+TEST_CASE("Pending devices - removing and adding devices keeps the order", "[nst][device][pending]")
+{
+    NstTestFixture fixture(use_fake_transport);
+    fixture.nst->SetConfig(ConfigKey::ACTIVE, true);
+    fixture.nst->SetConfig(ConfigKey::ENDPOINT_URL, std::string("fake://pending-remove"));
+    Device *second = fixture.nst->AddDevice(kTestDeviceIanaId, kTestDeviceSchemaId, 2);
+    Device *third = fixture.nst->AddDevice(kTestDeviceIanaId, kTestDeviceSchemaId, 3);
+    Reading *first_reading = fixture.device->AcquireReading(1, Nst::Precision::INT32);
+    Reading *second_reading = second->AcquireReading(1, Nst::Precision::INT32);
+    Reading *third_reading = third->AcquireReading(1, Nst::Precision::INT32);
+
+    // A removed device takes its buffered values with it and leaves the list
+    third_reading->AddValue(static_cast<int32_t>(3));
+    second_reading->AddValue(static_cast<int32_t>(2));
+    fixture.nst->RemoveDevice(second);
+    CHECK(NstUnitTest::PendingDevices(fixture.nst) == std::vector<const Device *>{ third });
+
+    // A device added after a removal goes last, also when it is touched first
+    Device *fourth = fixture.nst->AddDevice(kTestDeviceIanaId, kTestDeviceSchemaId, 4);
+    Reading *fourth_reading = fourth->AcquireReading(1, Nst::Precision::INT32);
+    fourth_reading->AddValue(static_cast<int32_t>(4));
+    first_reading->AddValue(static_cast<int32_t>(1));
+    CHECK(NstUnitTest::PendingDevices(fixture.nst) == std::vector<const Device *>{ fixture.device, third, fourth });
+    REQUIRE(fixture.nst->Dispatch());
+    CHECK(timeseries_device_ids(fixture.fake_transport->packets.back()) == std::vector<uint64_t>{ packed_device_id(kTestDeviceId), packed_device_id(3), packed_device_id(4) });
+
+    // The identity of the removed device comes back as a new device at the end of the list
+    Device *second_again = fixture.nst->AddDevice(kTestDeviceIanaId, kTestDeviceSchemaId, 2);
+    Reading *second_again_reading = second_again->AcquireReading(1, Nst::Precision::INT32);
+    second_again_reading->AddValue(static_cast<int32_t>(22));
+    third_reading->AddValue(static_cast<int32_t>(33));
+    REQUIRE(fixture.nst->Dispatch());
+    CHECK(timeseries_device_ids(fixture.fake_transport->packets.back()) == std::vector<uint64_t>{ packed_device_id(3), packed_device_id(2) });
+
+    // Removing the only device with buffered telemetry leaves nothing to send
+    fourth_reading->AddValue(static_cast<int32_t>(44));
+    fixture.nst->RemoveDevice(fourth);
+    CHECK(NstUnitTest::PendingDevices(fixture.nst).empty());
+    CHECK_FALSE(fixture.nst->Dispatch());
+    CHECK(fixture.fake_transport->packets.size() == 2);
+}
+
+TEST_CASE("Pending devices - failed additions and failed dispatches", "[nst][device][pending]")
+{
+    NstTestFixture fixture(use_fake_transport);
+    Device *second = fixture.nst->AddDevice(kTestDeviceIanaId, kTestDeviceSchemaId, 2);
+    Reading *first_reading = fixture.device->AcquireReading(1, Nst::Precision::INT32);
+    Reading *second_reading = second->AcquireReading(1, Nst::Precision::INT32);
+
+    SECTION("a rejected value leaves no payload behind")
+    {
+        // No transport yet: the value is rolled back
+        REQUIRE_THROWS(first_reading->AddValue(static_cast<int32_t>(1)));
+        fixture.nst->SetConfig(ConfigKey::ACTIVE, true);
+        fixture.nst->SetConfig(ConfigKey::ENDPOINT_URL, std::string("fake://pending-rejected"));
+        CHECK_FALSE(fixture.nst->Dispatch());
+        second_reading->AddValue(static_cast<int32_t>(2));
+        REQUIRE(fixture.nst->Dispatch());
+        CHECK(timeseries_device_ids(fixture.fake_transport->packets.back()) == std::vector<uint64_t>{ packed_device_id(2) });
+        first_reading->AddValue(static_cast<int32_t>(3));
+        REQUIRE(fixture.nst->Dispatch());
+        CHECK(timeseries_device_ids(fixture.fake_transport->packets.back()) == std::vector<uint64_t>{ packed_device_id(kTestDeviceId) });
+    }
+
+    SECTION("discard empties the list")
+    {
+        fixture.nst->SetConfig(ConfigKey::ACTIVE, true);
+        fixture.nst->SetConfig(ConfigKey::ENDPOINT_URL, std::string("fake://pending-discard"));
+        second_reading->AddValue(static_cast<int32_t>(2));
+        first_reading->AddValue(static_cast<int32_t>(1));
+        fixture.fake_transport->send_exception = std::make_exception_ptr(std::runtime_error("send failed"));
+        REQUIRE_FALSE(fixture.nst->Dispatch());
+        fixture.fake_transport->send_exception = nullptr;
+        CHECK(NstUnitTest::PendingDevices(fixture.nst).empty());
+        CHECK_FALSE(fixture.nst->Dispatch());
+
+        // Only the value added after the discard is sent
+        second_reading->AddValue(static_cast<int32_t>(4));
+        REQUIRE(fixture.nst->Dispatch());
+        REQUIRE(fixture.fake_transport->packets.size() == 1);
+        CHECK(timeseries_device_ids(fixture.fake_transport->packets[0]) == std::vector<uint64_t>{ packed_device_id(2) });
+        const auto *timeseries = parse_timeseries_payload(fixture.fake_transport->packets[0]);
+        CHECK(timeseries->readings()->Get(0)->instances_as_InstanceReadingsArrayInt32()->items()->Get(0)->values()->size() == 1);
+    }
+
+    SECTION("retain keeps the list for the retry")
+    {
+        fixture.nst->SetConfig(ConfigKey::ACTIVE, true);
+        fixture.nst->SetConfig(ConfigKey::ENDPOINT_URL, std::string("fake://pending-retain"));
+        fixture.nst->SetConfig(ConfigKey::DISPATCH_FAILURE_POLICY, DispatchFailurePolicy::RETAIN_BUFFERED);
+        second_reading->AddValue(static_cast<int32_t>(2));
+        first_reading->AddValue(static_cast<int32_t>(1));
+        fixture.fake_transport->send_exception = std::make_exception_ptr(std::runtime_error("send failed"));
+        REQUIRE_FALSE(fixture.nst->Dispatch());
+        fixture.fake_transport->send_exception = nullptr;
+        CHECK(NstUnitTest::PendingDevices(fixture.nst) == std::vector<const Device *>{ fixture.device, second });
+        REQUIRE(fixture.nst->Dispatch());
+        REQUIRE(fixture.fake_transport->packets.size() == 1);
+        CHECK(timeseries_device_ids(fixture.fake_transport->packets[0]) == std::vector<uint64_t>{ packed_device_id(kTestDeviceId), packed_device_id(2) });
+        CHECK_FALSE(fixture.nst->Dispatch());
+    }
+
+    SECTION("an overflow flush lists the device of the new value again")
+    {
+        fixture.nst->SetConfig(ConfigKey::ACTIVE, true);
+        fixture.nst->SetConfig(ConfigKey::ENDPOINT_URL, std::string("fake://pending-overflow"));
+        second_reading->AddValue(static_cast<int32_t>(2));
+        fixture.nst->SetConfig(ConfigKey::TRANSPORT_PACKET_SIZE, static_cast<uint64_t>(NstUnitTest::CallBuildPacket(fixture.nst).size()));
+
+        // Does not fit next to the buffered value: the buffered packet is sent first
+        first_reading->AddValue(static_cast<int32_t>(1));
+        REQUIRE(fixture.fake_transport->packets.size() == 1);
+        CHECK(timeseries_device_ids(fixture.fake_transport->packets[0]) == std::vector<uint64_t>{ packed_device_id(2) });
+        CHECK(NstUnitTest::PendingDevices(fixture.nst) == std::vector<const Device *>{ fixture.device });
+        REQUIRE(fixture.nst->Dispatch());
+        REQUIRE(fixture.fake_transport->packets.size() == 2);
+        CHECK(timeseries_device_ids(fixture.fake_transport->packets[1]) == std::vector<uint64_t>{ packed_device_id(kTestDeviceId) });
+        CHECK_FALSE(fixture.nst->Dispatch());
+    }
+}
+
+// Sensor ID and INT32 values of every reading in a packet, per timeseries payload in packet order
+static std::vector<std::vector<std::pair<int32_t, std::vector<int32_t>>>> timeseries_int32_values(const std::vector<uint8_t> &packet)
+{
+    std::vector<std::vector<std::pair<int32_t, std::vector<int32_t>>>> devices;
+    for(const auto &payload : parse_payloads(packet))
+    {
+        REQUIRE(payload.header.payload_type_id == PAYLOAD_TYPE_TIMESERIES_V1);
+        auto &readings = devices.emplace_back();
+        for(const auto *reading : *flatbuffers::GetRoot<nst::protocol::Timeseries>(payload.data)->readings())
+        {
+            auto &entry = readings.emplace_back(reading->sensor_id(), std::vector<int32_t>{});
+            for(const auto *item : *reading->instances_as_InstanceReadingsArrayInt32()->items())
+                entry.second.insert(entry.second.end(), item->values()->begin(), item->values()->end());
+        }
+    }
+    return devices;
+}
+
+TEST_CASE("Device payloads - a kept payload follows every change of its device", "[nst][device][payload]")
+{
+    using Values = std::vector<std::vector<std::pair<int32_t, std::vector<int32_t>>>>;
+    NstTestFixture fixture(use_fake_transport);
+    fixture.nst->SetConfig(ConfigKey::ACTIVE, true);
+    fixture.nst->SetConfig(ConfigKey::ENDPOINT_URL, std::string("fake://device-payloads"));
+    Device *second = fixture.nst->AddDevice(kTestDeviceIanaId, kTestDeviceSchemaId, 2);
+    Reading *first_a = fixture.device->AcquireReading(1, Nst::Precision::INT32);
+    Reading *first_b = fixture.device->AcquireReading(2, Nst::Precision::INT32);
+    Reading *second_a = second->AcquireReading(1, Nst::Precision::INT32);
+    const auto &packets = fixture.fake_transport->packets;
+
+    SECTION("values added to devices in turn")
+    {
+        first_a->AddValue(int32_t{ 1 });
+        second_a->AddValue(int32_t{ 2 });
+        first_b->AddValue(int32_t{ 3 });
+        first_a->AddValue(int32_t{ 4 });
+        const auto kept = NstUnitTest::CheckKeptPayloads(fixture.nst);
+        CHECK(kept.kept == 2);
+        CHECK(kept.stale == 0);
+        REQUIRE(fixture.nst->Dispatch());
+        REQUIRE(packets.size() == 1);
+        CHECK(timeseries_int32_values(packets[0])
+              == Values{
+                  { { 1, { 1, 4 } }, { 2, { 3 } } },
+                  { { 1, { 2 } } }
+        });
+
+        // Nothing of the sent values is left in a payload
+        CHECK(NstUnitTest::CheckKeptPayloads(fixture.nst).stale == 0);
+        second_a->AddValue(int32_t{ 5 });
+        REQUIRE(fixture.nst->Dispatch());
+        CHECK(timeseries_int32_values(packets[1]) == Values{ { { 1, { 5 } } } });
+    }
+
+    SECTION("a released reading takes its values out of the payload")
+    {
+        first_a->AddValue(int32_t{ 1 });
+        first_b->AddValue(int32_t{ 2 });
+        second_a->AddValue(int32_t{ 3 });
+        fixture.device->ReleaseReading(first_a);
+        CHECK(NstUnitTest::CheckKeptPayloads(fixture.nst).stale == 0);
+        REQUIRE(fixture.nst->Dispatch());
+        CHECK(timeseries_int32_values(packets[0]) == Values{ { { 2, { 2 } } }, { { 1, { 3 } } } });
+
+        second_a->AddValue(int32_t{ 4 });
+        second->ReleaseReading(second_a);
+        CHECK(NstUnitTest::CheckKeptPayloads(fixture.nst).stale == 0);
+        CHECK_FALSE(fixture.nst->Dispatch());
+        REQUIRE(packets.size() == 1);
+    }
+
+    SECTION("a released snapshot takes its values out of the payload")
+    {
+        Snapshot *snapshot = fixture.device->AcquireSnapshot();
+        snapshot->AddValue(7, int32_t{ 70 });
+        first_a->AddValue(int32_t{ 1 });
+        fixture.device->ReleaseSnapshot(snapshot);
+        CHECK(NstUnitTest::CheckKeptPayloads(fixture.nst).stale == 0);
+        REQUIRE(fixture.nst->Dispatch());
+        const auto *timeseries = parse_timeseries_payload(packets[0]);
+        CHECK(timeseries->snapshots() == nullptr);
+        CHECK(timeseries_int32_values(packets[0]) == Values{ { { 1, { 1 } } } });
+    }
+
+    SECTION("a value that overflows the packet is sent once, in the next packet")
+    {
+        second_a->AddValue(int32_t{ 2 });
+        fixture.nst->SetConfig(ConfigKey::TRANSPORT_PACKET_SIZE, static_cast<uint64_t>(NstUnitTest::CallBuildPacket(fixture.nst).size()));
+
+        // Each value fills a packet, so each addition sends the value buffered before it
+        first_a->AddValue(int32_t{ 1 });
+        CHECK(NstUnitTest::CheckKeptPayloads(fixture.nst).stale == 0);
+        first_a->AddValue(int32_t{ 5 });
+        CHECK(NstUnitTest::CheckKeptPayloads(fixture.nst).stale == 0);
+        second_a->AddValue(int32_t{ 6 });
+        CHECK(NstUnitTest::CheckKeptPayloads(fixture.nst).stale == 0);
+        REQUIRE(fixture.nst->Dispatch());
+        REQUIRE(packets.size() == 4);
+        CHECK(timeseries_int32_values(packets[0]) == Values{ { { 1, { 2 } } } });
+        CHECK(timeseries_int32_values(packets[1]) == Values{ { { 1, { 1 } } } });
+        CHECK(timeseries_int32_values(packets[2]) == Values{ { { 1, { 5 } } } });
+        CHECK(timeseries_int32_values(packets[3]) == Values{ { { 1, { 6 } } } });
+        CHECK(timeseries_device_ids(packets[3]) == std::vector<uint64_t>{ packed_device_id(2) });
+    }
+
+    SECTION("a rejected value is not in the payload")
+    {
+        first_a->AddValue(int32_t{ 1 });
+        const uint64_t packet_size = NstUnitTest::CallBuildPacket(fixture.nst).size();
+        REQUIRE(fixture.nst->Dispatch());
+
+        // Too small for any value: the value is taken back out, and the device holds nothing
+        fixture.nst->SetConfig(ConfigKey::TRANSPORT_PACKET_SIZE, packet_size - 1);
+        REQUIRE_THROWS(first_a->AddValue(int32_t{ 2 }));
+        CHECK(NstUnitTest::CheckKeptPayloads(fixture.nst).stale == 0);
+        CHECK_FALSE(fixture.nst->Dispatch());
+        fixture.nst->SetConfig(ConfigKey::TRANSPORT_PACKET_SIZE, packet_size);
+        first_a->AddValue(int32_t{ 3 });
+        REQUIRE(fixture.nst->Dispatch());
+        REQUIRE(packets.size() == 2);
+        CHECK(timeseries_int32_values(packets[1]) == Values{ { { 1, { 3 } } } });
+    }
+
+    SECTION("values added with and without a system UUID")
+    {
+        first_a->AddValue(int32_t{ 1 });
+        fixture.nst->SetConfig(ConfigKey::SYSTEM_UUID, std::optional<SystemUUID>(SystemUUID{ 1, 2, 3 }));
+        first_a->AddValue(int32_t{ 2 });
+        second_a->AddValue(int32_t{ 3 });
+        CHECK(NstUnitTest::CheckKeptPayloads(fixture.nst).stale == 0);
+        fixture.nst->SetConfig(ConfigKey::SYSTEM_UUID, std::optional<SystemUUID>());
+        first_b->AddValue(int32_t{ 4 });
+        CHECK(NstUnitTest::CheckKeptPayloads(fixture.nst).stale == 0);
+        REQUIRE(fixture.nst->Dispatch());
+        CHECK(timeseries_int32_values(packets[0])
+              == Values{
+                  { { 1, { 1, 2 } }, { 2, { 4 } } },
+                  { { 1, { 3 } } }
+        });
+    }
+}
+
+TEST_CASE("Device payloads - kept payloads match the buffered values after mixed operations", "[nst][device][payload]")
+{
+    NstTestFixture fixture(use_fake_transport);
+    fixture.nst->SetConfig(ConfigKey::ACTIVE, true);
+    fixture.nst->SetConfig(ConfigKey::ENDPOINT_URL, std::string("fake://device-payloads-mixed"));
+    fixture.nst->SetConfig(ConfigKey::TRANSPORT_PACKET_SIZE, 420ULL);
+
+    struct TestDevice
+    {
+        Device *device;
+        std::array<Reading *, 3> readings;
+        Snapshot *snapshot;
+    };
+    std::vector<TestDevice> devices;
+    for(uint64_t id = 1; id <= 4; ++id)
+    {
+        Device *device = id == kTestDeviceId ? fixture.device : fixture.nst->AddDevice(kTestDeviceIanaId, kTestDeviceSchemaId, id);
+        devices.push_back(TestDevice{
+            device, { device->AcquireReading(1, Nst::Precision::INT32), device->AcquireReading(2, Nst::Precision::FLOAT64), device->AcquireReading(3, Nst::Precision::UINT16) },
+            device->AcquireSnapshot()
+        });
+    }
+
+    // A fixed sequence: additions of every kind, dispatches that work and fail, readings released and
+    // acquired again, and the system UUID switched on and off. Values that cannot be added are skipped.
+    uint32_t state = 12345;
+    const auto next = [&state](uint32_t bound)
+    {
+        state = state * 1664525U + 1013904223U;
+        return (state >> 8U) % bound;
+    };
+    size_t kept_total = 0;
+    bool aggregate = false;
+    for(int step = 0; step < 3000; ++step)
+    {
+        TestDevice &target = devices[next(4)];
+        const uint32_t reading = next(3);
+        const uint32_t operation = next(100);
+        try
+        {
+            if(operation < 55)
+            {
+                if(reading == 0)
+                    target.readings[0]->AddValue(static_cast<int32_t>(step));
+                else if(reading == 1)
+                    target.readings[1]->AddValue(static_cast<double>(step) * 0.5);
+                else
+                    target.readings[2]->AddValue(static_cast<uint16_t>(step));
+            }
+            else if(operation < 62)
+                target.readings[reading]->AddWindowReading(WindowReading{ 1000, 2000, 4, 1.0, 9.0, 5.0 });
+            else if(operation < 72)
+                target.snapshot->AddValue(static_cast<int32_t>(next(5)), static_cast<int32_t>(step));
+            else if(operation < 82)
+                fixture.nst->Dispatch();
+            else if(operation < 87)
+            {
+                target.device->ReleaseReading(target.readings[0]);
+                target.readings[0] = target.device->AcquireReading(1, Nst::Precision::INT32);
+            }
+            else if(operation < 90)
+            {
+                target.device->ReleaseSnapshot(target.snapshot);
+                target.snapshot = target.device->AcquireSnapshot();
+            }
+            else if(operation < 93)
+            {
+                const std::array<uint8_t, 6> raw{ 1, 2, 3, 4, 5, 6 };
+                fixture.nst->AddRawPayload(1, 1, raw.data(), static_cast<uint16_t>(raw.size()));
+            }
+            else if(operation < 96)
+            {
+                fixture.fake_transport->send_exception = std::make_exception_ptr(std::runtime_error("send failed"));
+                fixture.nst->Dispatch();
+                fixture.fake_transport->send_exception = nullptr;
+            }
+            else if(operation < 98)
+            {
+                aggregate = !aggregate;
+                fixture.nst->SetConfig(ConfigKey::SYSTEM_UUID, aggregate ? std::optional<SystemUUID>(SystemUUID{ 9 }) : std::optional<SystemUUID>());
+            }
+            else
+                fixture.nst->SetConfig(ConfigKey::DISPATCH_FAILURE_POLICY, next(2) == 0 ? DispatchFailurePolicy::DISCARD_BUFFERED : DispatchFailurePolicy::RETAIN_BUFFERED);
+        }
+        catch(const std::runtime_error &)
+        {
+            fixture.fake_transport->send_exception = nullptr;
+        }
+
+        const auto kept = NstUnitTest::CheckKeptPayloads(fixture.nst);
+        kept_total += kept.kept;
+        if(kept.stale != 0)
+            FAIL("a kept payload is stale after step " << step << ", operation " << operation);
+    }
+    // Payloads were kept between steps, so the comparison above was not empty
+    CHECK(kept_total > 3000);
+    for(const auto &packet : fixture.fake_transport->packets)
+        REQUIRE(packet.size() <= 420);
+}
+
+TEST_CASE("Pending readings - idle readings do not change the payload", "[nst][device][pending]")
+{
+    using Values = std::vector<std::vector<std::pair<int32_t, std::vector<int32_t>>>>;
+    NstTestFixture fixture(use_fake_transport);
+    fixture.nst->SetConfig(ConfigKey::ACTIVE, true);
+    fixture.nst->SetConfig(ConfigKey::ENDPOINT_URL, std::string("fake://pending-readings"));
+    std::vector<Reading *> readings;
+    for(int32_t id = 1; id <= 50; ++id)
+        readings.push_back(fixture.device->AcquireReading(id, Nst::Precision::INT32));
+    const auto &packets = fixture.fake_transport->packets;
+    CHECK(NstUnitTest::PendingReadings(fixture.nst, fixture.device).empty());
+
+    SECTION("readings touched out of order are sent in the order they were acquired")
+    {
+        readings[39]->AddValue(int32_t{ 400 });
+        readings[2]->AddValue(int32_t{ 30 });
+        readings[16]->AddValue(int32_t{ 170 });
+        readings[2]->AddValue(int32_t{ 31 });
+        CHECK(NstUnitTest::PendingReadings(fixture.nst, fixture.device) == std::vector<size_t>{ 2, 16, 39 });
+        CHECK(NstUnitTest::CheckKeptPayloads(fixture.nst).stale == 0);
+        REQUIRE(fixture.nst->Dispatch());
+        CHECK(timeseries_int32_values(packets[0])
+              == Values{
+                  { { 3, { 30, 31 } }, { 17, { 170 } }, { 40, { 400 } } }
+        });
+        CHECK(NstUnitTest::PendingReadings(fixture.nst, fixture.device).empty());
+        CHECK_FALSE(fixture.nst->Dispatch());
+    }
+
+    SECTION("window readings list their reading")
+    {
+        readings[9]->AddWindowReading(WindowReading{ 1000, 2000, 4, 1.0, 9.0, 5.0 });
+        CHECK(NstUnitTest::PendingReadings(fixture.nst, fixture.device) == std::vector<size_t>{ 9 });
+        CHECK(NstUnitTest::CheckKeptPayloads(fixture.nst).stale == 0);
+        REQUIRE(fixture.nst->Dispatch());
+        const auto *timeseries = parse_timeseries_payload(packets[0]);
+        REQUIRE(timeseries->readings()->size() == 1);
+        CHECK(timeseries->readings()->Get(0)->sensor_id() == 10);
+        CHECK(NstUnitTest::PendingReadings(fixture.nst, fixture.device).empty());
+    }
+
+    SECTION("a released reading leaves the list, and a new reading is listed last")
+    {
+        readings[4]->AddValue(int32_t{ 50 });
+        readings[1]->AddValue(int32_t{ 20 });
+        fixture.device->ReleaseReading(readings[1]);
+        Reading *again = fixture.device->AcquireReading(2, Nst::Precision::INT32);
+        again->AddValue(int32_t{ 21 });
+        readings[0]->AddValue(int32_t{ 10 });
+        // The released reading was second; the reading acquired in its place is last
+        CHECK(NstUnitTest::PendingReadings(fixture.nst, fixture.device) == std::vector<size_t>{ 0, 3, 49 });
+        REQUIRE(fixture.nst->Dispatch());
+        CHECK(timeseries_int32_values(packets[0])
+              == Values{
+                  { { 1, { 10 } }, { 5, { 50 } }, { 2, { 21 } } }
+        });
+    }
+
+    SECTION("a value that overflows the packet lists its reading again")
+    {
+        readings[7]->AddValue(int32_t{ 80 });
+        fixture.nst->SetConfig(ConfigKey::TRANSPORT_PACKET_SIZE, static_cast<uint64_t>(NstUnitTest::CallBuildPacket(fixture.nst).size()));
+        readings[7]->AddValue(int32_t{ 81 });
+        readings[3]->AddValue(int32_t{ 40 });
+        CHECK(NstUnitTest::PendingReadings(fixture.nst, fixture.device) == std::vector<size_t>{ 3 });
+        REQUIRE(fixture.nst->Dispatch());
+        REQUIRE(packets.size() == 3);
+        CHECK(timeseries_int32_values(packets[0]) == Values{ { { 8, { 80 } } } });
+        CHECK(timeseries_int32_values(packets[1]) == Values{ { { 8, { 81 } } } });
+        CHECK(timeseries_int32_values(packets[2]) == Values{ { { 4, { 40 } } } });
+    }
+
+    SECTION("a rejected value leaves nothing to send")
+    {
+        // No transport yet: the value is taken back out, and its reading stays listed without a value
+        NstTestFixture unconfigured(use_fake_transport);
+        Reading *reading = unconfigured.device->AcquireReading(1, Nst::Precision::INT32);
+        REQUIRE_THROWS(reading->AddValue(int32_t{ 1 }));
+        CHECK(NstUnitTest::PendingReadings(unconfigured.nst, unconfigured.device) == std::vector<size_t>{ 0 });
+        unconfigured.nst->SetConfig(ConfigKey::ACTIVE, true);
+        unconfigured.nst->SetConfig(ConfigKey::ENDPOINT_URL, std::string("fake://pending-readings-rejected"));
+        CHECK_FALSE(unconfigured.nst->Dispatch());
+        reading->AddValue(int32_t{ 2 });
+        REQUIRE(unconfigured.nst->Dispatch());
+        CHECK(timeseries_int32_values(unconfigured.fake_transport->packets[0]) == Values{ { { 1, { 2 } } } });
+        CHECK(NstUnitTest::PendingReadings(unconfigured.nst, unconfigured.device).empty());
+    }
+}
+
+TEST_CASE("Readings built one after another carry only their own values", "[nst][reading][payload]")
+{
+    using Values = std::vector<std::vector<std::pair<int32_t, std::vector<int32_t>>>>;
+    NstTestFixture fixture(use_fake_transport);
+    fixture.nst->SetConfig(ConfigKey::ACTIVE, true);
+    fixture.nst->SetConfig(ConfigKey::ENDPOINT_URL, std::string("fake://readings-in-turn"));
+    const auto &packets = fixture.fake_transport->packets;
+
+    SECTION("a long reading before a short one, with and without an interval")
+    {
+        Reading *first = fixture.device->AcquireReading(1, Nst::Precision::INT32);
+        Reading *second = fixture.device->AcquireReading(2, Nst::Precision::INT32);
+        Reading *third = fixture.device->AcquireReading(3, Nst::Precision::INT32, 100);
+        for(int32_t value = 10; value < 15; ++value)
+            first->AddValue(value);
+        second->AddValue(int32_t{ 20 });
+        for(int32_t value = 30; value < 33; ++value)
+            third->AddValue(value);
+        REQUIRE(fixture.nst->Dispatch());
+        CHECK(timeseries_int32_values(packets[0])
+              == Values{
+                  { { 1, { 10, 11, 12, 13, 14 } }, { 2, { 20 } }, { 3, { 30, 31, 32 } } }
+        });
+        const auto *readings = parse_timeseries_payload(packets[0])->readings();
+        CHECK(readings->Get(0)->instances_as_InstanceReadingsArrayInt32()->items()->Get(0)->time_offsets()->size() == 5);
+        CHECK(readings->Get(1)->instances_as_InstanceReadingsArrayInt32()->items()->Get(0)->time_offsets()->size() == 1);
+        CHECK(readings->Get(2)->instances_as_InstanceReadingsArrayInt32()->items()->Get(0)->time_offsets() == nullptr);
+
+        third->AddValue(int32_t{ 33 });
+        first->AddValue(int32_t{ 15 });
+        REQUIRE(fixture.nst->Dispatch());
+        CHECK(timeseries_int32_values(packets[1])
+              == Values{
+                  { { 1, { 15 } }, { 3, { 33 } } }
+        });
+    }
+
+    SECTION("values more than 65535 ms apart are split, each part with its own values")
+    {
+        Reading *reading = fixture.device->AcquireReading(1, Nst::Precision::INT32);
+        Reading *other = fixture.device->AcquireReading(2, Nst::Precision::INT32);
+        {
+            TimestampOverrideGuard timestamps({ 0x10000, 0x10001, 0x10002, 0x20000, 0x20005 });
+            for(int32_t value = 1; value <= 4; ++value)
+                reading->AddValue(value);
+            other->AddValue(int32_t{ 9 });
+        }
+        REQUIRE(fixture.nst->Dispatch());
+        const auto *items = parse_timeseries_payload(packets[0])->readings()->Get(0)->instances_as_InstanceReadingsArrayInt32()->items();
+        REQUIRE(items->size() == 2);
+        CHECK(std::vector<int32_t>(items->Get(0)->values()->begin(), items->Get(0)->values()->end()) == std::vector<int32_t>{ 1, 2, 3 });
+        CHECK(std::vector<uint16_t>(items->Get(0)->time_offsets()->begin(), items->Get(0)->time_offsets()->end()) == std::vector<uint16_t>{ 0, 1, 2 });
+        CHECK(std::vector<int32_t>(items->Get(1)->values()->begin(), items->Get(1)->values()->end()) == std::vector<int32_t>{ 4 });
+        CHECK(std::vector<uint16_t>(items->Get(1)->time_offsets()->begin(), items->Get(1)->time_offsets()->end()) == std::vector<uint16_t>{ 0 });
+        const auto *other_items = parse_timeseries_payload(packets[0])->readings()->Get(1)->instances_as_InstanceReadingsArrayInt32()->items();
+        REQUIRE(other_items->size() == 1);
+        CHECK(std::vector<uint16_t>(other_items->Get(0)->time_offsets()->begin(), other_items->Get(0)->time_offsets()->end()) == std::vector<uint16_t>{ 5 });
+    }
+
+    SECTION("boolean readings of different lengths")
+    {
+        Reading *first = fixture.device->AcquireReading(1, Nst::Precision::BOOL);
+        Reading *second = fixture.device->AcquireReading(2, Nst::Precision::BOOL);
+        for(const bool value : { true, false, true, true })
+            first->AddValue(value);
+        second->AddValue(false);
+        REQUIRE(fixture.nst->Dispatch());
+        const auto *readings = parse_timeseries_payload(packets[0])->readings();
+        const auto *long_values = readings->Get(0)->instances_as_InstanceReadingsArrayBool()->items()->Get(0)->values();
+        const auto *short_values = readings->Get(1)->instances_as_InstanceReadingsArrayBool()->items()->Get(0)->values();
+        CHECK(std::vector<uint8_t>(long_values->begin(), long_values->end()) == std::vector<uint8_t>{ 1, 0, 1, 1 });
+        CHECK(std::vector<uint8_t>(short_values->begin(), short_values->end()) == std::vector<uint8_t>{ 0 });
+    }
+
+    SECTION("two threads build their own readings")
+    {
+        const auto run = [](int32_t base, std::vector<std::vector<uint8_t>> &sent)
+        {
+            NstTestFixture own(use_fake_transport);
+            own.nst->SetConfig(ConfigKey::ACTIVE, true);
+            own.nst->SetConfig(ConfigKey::ENDPOINT_URL, std::string("fake://readings-per-thread"));
+            Reading *reading = own.device->AcquireReading(1, Nst::Precision::INT32);
+            for(int32_t round = 0; round < 200; ++round)
+            {
+                for(int32_t value = 0; value <= round % 7; ++value)
+                    reading->AddValue(base + value);
+                own.nst->Dispatch();
+            }
+            sent = own.fake_transport->packets;
+        };
+        std::vector<std::vector<uint8_t>> sent_a;
+        std::vector<std::vector<uint8_t>> sent_b;
+        std::thread thread_a(run, 1000, std::ref(sent_a));
+        std::thread thread_b(run, 2000, std::ref(sent_b));
+        thread_a.join();
+        thread_b.join();
+        for(const auto *sent : { &sent_a, &sent_b })
+        {
+            const int32_t base = sent == &sent_a ? 1000 : 2000;
+            REQUIRE(sent->size() == 200);
+            for(int32_t round = 0; round < 200; ++round)
+            {
+                std::vector<int32_t> expected;
+                for(int32_t value = 0; value <= round % 7; ++value)
+                    expected.push_back(base + value);
+                REQUIRE(timeseries_int32_values((*sent)[static_cast<size_t>(round)]) == Values{ { { 1, expected } } });
+            }
+        }
+    }
+}
+
+TEST_CASE("Worker wake-ups - none while no deadline changes", "[nst][worker][wakeups]")
+{
+    NstTestFixture fixture(use_fake_transport);
+    fixture.nst->SetConfig(ConfigKey::ACTIVE, true);
+    fixture.nst->SetConfig(ConfigKey::ENDPOINT_URL, std::string("fake://worker-wakeups"));
+    auto *reading = fixture.device->AcquireReading(1, Nst::Precision::INT32);
+
+    // Neither timer is on: values, dispatches and manifest changes leave the worker asleep
+    uint64_t wakeups = NstUnitTest::WorkerWakeups(fixture.nst);
+    for(int32_t value = 0; value < 100; ++value)
+    {
+        reading->AddValue(value);
+        if(value % 10 == 9)
+            REQUIRE(fixture.nst->Dispatch());
+    }
+    for(int32_t id = 1; id <= 20; ++id)
+    {
+        SensorInfo sensor;
+        sensor.sensor_id = id;
+        fixture.device->AddSensor(std::move(sensor));
+    }
+    REQUIRE(NstUnitTest::WorkerWakeups(fixture.nst) == wakeups);
+    REQUIRE(fixture.fake_transport->packets.size() == 10);
+
+    // Telemetry timer on: nothing is buffered, so there is still no deadline
+    fixture.nst->SetConfig(ConfigKey::TELEMETRY_INTERVAL_MS, 60000ULL);
+    fixture.nst->SetConfig(ConfigKey::TELEMETRY_AUTO_SEND, true);
+    REQUIRE(NstUnitTest::WorkerWakeups(fixture.nst) == wakeups);
+    REQUIRE(!NstUnitTest::TelemetryDeadline(fixture.nst));
+
+    // The first value sets the deadline; the following values keep it
+    reading->AddValue(int32_t{ 1 });
+    REQUIRE(NstUnitTest::WorkerWakeups(fixture.nst) == wakeups + 1);
+    const auto deadline = NstUnitTest::TelemetryDeadline(fixture.nst);
+    REQUIRE(deadline);
+    for(int32_t value = 0; value < 50; ++value)
+        reading->AddValue(value);
+    REQUIRE(NstUnitTest::WorkerWakeups(fixture.nst) == wakeups + 1);
+    REQUIRE(NstUnitTest::TelemetryDeadline(fixture.nst) == deadline);
+
+    // A dispatch clears the deadline; a dispatch with nothing buffered changes nothing
+    REQUIRE(fixture.nst->Dispatch());
+    REQUIRE(NstUnitTest::WorkerWakeups(fixture.nst) == wakeups + 2);
+    REQUIRE(!NstUnitTest::TelemetryDeadline(fixture.nst));
+    REQUIRE(!fixture.nst->Dispatch());
+    REQUIRE(NstUnitTest::WorkerWakeups(fixture.nst) == wakeups + 2);
+
+    // Manifest timer on: the deadline is set once, and further sensors keep it
+    fixture.nst->SetConfig(ConfigKey::MANIFEST_INTERVAL_MS, 60000ULL);
+    wakeups = NstUnitTest::WorkerWakeups(fixture.nst);
+    fixture.nst->SetConfig(ConfigKey::MANIFEST_AUTO_SEND, true);
+    REQUIRE(NstUnitTest::WorkerWakeups(fixture.nst) == wakeups + 1);
+    for(int32_t id = 21; id <= 40; ++id)
+    {
+        SensorInfo sensor;
+        sensor.sensor_id = id;
+        fixture.device->AddSensor(std::move(sensor));
+    }
+    REQUIRE(NstUnitTest::WorkerWakeups(fixture.nst) == wakeups + 1);
+}
+
+TEST_CASE("Worker wake-ups - an earlier deadline reaches a sleeping worker", "[nst][worker][wakeups]")
+{
+    NstTestFixture fixture(use_fake_transport);
+    fixture.nst->SetConfig(ConfigKey::ACTIVE, true);
+    fixture.nst->SetConfig(ConfigKey::ENDPOINT_URL, std::string("fake://worker-earlier-deadline"));
+    fixture.nst->SetConfig(ConfigKey::TELEMETRY_INTERVAL_MS, 600000ULL);
+    fixture.nst->SetConfig(ConfigKey::TELEMETRY_AUTO_SEND, true);
+    auto *reading = fixture.device->AcquireReading(1, Nst::Precision::INT32);
+    reading->AddValue(int32_t{ 7 });
+    for(int32_t value = 0; value < 20; ++value)
+        reading->AddValue(value);
+
+    // Wait until the worker sleeps towards the deadline ten minutes away: only then does the
+    // shorter interval below need the notification to reach it
+    const auto original = NstUnitTest::TelemetryDeadline(fixture.nst);
+    REQUIRE(original);
+    const auto asleep_by = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while(NstUnitTest::WorkerSleepDeadline(fixture.nst) != original && std::chrono::steady_clock::now() < asleep_by)
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    REQUIRE(NstUnitTest::WorkerSleepDeadline(fixture.nst) == original);
+    REQUIRE(fixture.fake_transport->successful_sends.load() == 0);
+
+    fixture.nst->SetConfig(ConfigKey::TELEMETRY_INTERVAL_MS, 20ULL);
+    const auto give_up = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while(fixture.fake_transport->successful_sends.load() == 0 && std::chrono::steady_clock::now() < give_up)
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    REQUIRE(fixture.fake_transport->successful_sends.load() == 1);
+    REQUIRE(!NstUnitTest::TelemetryDeadline(fixture.nst));
 }
 
 TEST_CASE("Core aggregate - UUID configuration owns bytes and supports runtime updates", "[nst][aggregate][config][c-api]")

@@ -39,7 +39,7 @@ void SnapshotP::AddValue(int32_t sensor_id, Reading::Precision value)
     bool packet_fits;
     try
     {
-        packet_fits = _device->_nst->PacketFitsTransportLocked();
+        packet_fits = _device->_nst->PacketFitsTransportLocked(_device);
     }
     catch(...)
     {
@@ -53,7 +53,7 @@ void SnapshotP::AddValue(int32_t sensor_id, Reading::Precision value)
         _values.emplace_back(sensor_id, value);
         try
         {
-            packet_fits = _device->_nst->PacketFitsTransportLocked();
+            packet_fits = _device->_nst->PacketFitsTransportLocked(_device);
         }
         catch(...)
         {
