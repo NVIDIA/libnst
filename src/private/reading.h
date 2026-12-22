@@ -46,10 +46,16 @@ public:
     }
 
 private:
+    friend class DeviceP;
+
     DeviceP *_device;
     int32_t _sensorId;
     uint16_t _intervalMs = 0;
     uint64_t _startMs = 0;
+    // Position in DeviceP::_readings order; keeps DeviceP::_pending_readings in the same order
+    uint64_t _sequence = 0;
+    // True while the reading is listed in DeviceP::_pending_readings
+    bool _pending = false;
 
     std::vector<WindowReading> _windowReadings;
 
@@ -165,12 +171,16 @@ private:
         if constexpr(!std::is_same_v<T, bool>)
             window_offset = BuildWindowReadingsFB<T>(builder, window_type);
 
-        // create instance readings vector
-        std::vector<flatbuffers::Offset<U>> instance_readings;
+        // A reading is built again for every value added to its device. These vectors only carry the
+        // values to the builder, so each thread keeps them between calls instead of allocating them.
+        static thread_local std::vector<flatbuffers::Offset<U>> instance_readings;
+        static thread_local std::vector<uint16_t> time_offsets;
+        static thread_local std::vector<T> v;
+        instance_readings.clear();
 
         if(_intervalMs > 0)
         {
-            std::vector<T> v;
+            v.clear();
             v.reserve(values.size());
             for(const auto &[ts, val] : values)
                 v.push_back(val);
@@ -183,8 +193,8 @@ private:
         {
             for(size_t index = 0; index < values.size();)
             {
-                std::vector<uint16_t> time_offsets;
-                std::vector<T> v;
+                time_offsets.clear();
+                v.clear();
                 const uint64_t aligned_start = values[index].first & ~static_cast<uint64_t>(0xFFFF);
 
                 for(size_t i = index; i <= values.size(); ++i)

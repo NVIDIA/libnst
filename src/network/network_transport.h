@@ -40,6 +40,9 @@ struct NetworkHandlers
 {
     /// One received payload; data is valid during the call and has no alignment guarantee
     std::function<void(const NetworkPeer &, uint32_t iana_id, uint32_t payload_type_id, const uint8_t *data, uint16_t size)> receive;
+    /// Datagram transports only, optional: the payload records of one received container in a single call, in
+    /// place of one receive call per payload. The records are well formed; data is valid during the call
+    std::function<void(const NetworkPeer &, const uint8_t *records, size_t size)> container;
     std::function<void(const NetworkPeer &, bool connected)> connection; ///< connection-oriented transports only
     std::function<void(std::exception_ptr)> failure;                     ///< an I/O thread stopped on a fatal error
     std::function<void(const std::string &)> log;                        ///< optional diagnostics
@@ -171,8 +174,6 @@ private:
     std::vector<uint8_t> _container; ///< empty, or the container header followed by buffered payload records
 
 #ifdef NST_ENABLE_STATISTICS
-
-protected:
     Statistics *_statistics = nullptr;
 #endif
 };

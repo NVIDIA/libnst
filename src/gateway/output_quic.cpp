@@ -80,6 +80,44 @@ public:
         return SendResult::FAILED;
     }
 
+    // A stream carries payload records without container boundaries, so the records of one received
+    // container leave in one dispatch: the bytes on the stream are those of single dispatches.
+    size_t SendBatch(const Payload *payloads, size_t count, const std::string &input_description) override
+    {
+        if(!_stream || count < 2)
+            return Output::SendBatch(payloads, count, input_description);
+
+        std::unique_lock lock(_mutex);
+        if(_peers.empty())
+        {
+            lock.unlock();
+            return Output::SendBatch(payloads, count, input_description);
+        }
+        for(size_t index = 0; index < count; ++index)
+        {
+            if(!_transport.AddPayload(payloads[index].iana_id, payloads[index].payload_type_id, payloads[index].data, payloads[index].size))
+            {
+                // More than one dispatch may hold: send them one by one
+                _transport.ClearPayloads();
+                lock.unlock();
+                return Output::SendBatch(payloads, count, input_description);
+            }
+        }
+        const bool sent = _transport.DispatchPayloads(&_peers.back());
+#ifdef NST_ENABLE_STATISTICS
+        RecordBatched(sent, count - 1);
+#endif
+        if(sent)
+            return count;
+        // Without a debug callback no message is built: a failed batch may hold many payloads
+        if(_debug)
+        {
+            for(size_t index = 0; index < count; ++index)
+                Debug("dropped " + std::to_string(payloads[index].size) + "-byte payload from input " + input_description + " because the QUIC send failed");
+        }
+        return 0;
+    }
+
 #ifdef NST_ENABLE_STATISTICS
     void SetStatistics(Statistics &statistics) override
     {

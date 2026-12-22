@@ -28,7 +28,7 @@ run_one_case() {
   local start
   local end
   start=$(date +%s%N)
-  "${NSTIGATOR}" throughput --case "${case_id}" --host 127.0.0.1 --port "${NSTIGATOR_PORT}" >"$appout"
+  "${NSTIGATOR}" throughput --case "${case_id}" --rate "${NST_THROUGHPUT_RATE}" --host 127.0.0.1 --port "${NSTIGATOR_PORT}" >"$appout"
   end=$(date +%s%N)
   trap - EXIT
   stop_running_nstener

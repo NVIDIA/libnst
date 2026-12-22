@@ -9,8 +9,10 @@
 #include <fstream>
 #include <iterator>
 #include <limits>
+#include <new>
 #include <string_view>
 #include <system_error>
+#include <type_traits>
 #include <utility>
 #include <vector>
 #include "nst_defs.h"
@@ -53,14 +55,34 @@ struct NetworkTransportQUIC::Connection
 };
 
 
+// One allocation holds the context and, behind it, the bytes MsQuic refers to until the send completes
 struct NetworkTransportQUIC::SendContext
 {
     QUIC_BUFFER buffer{};
-    std::unique_ptr<uint8_t[]> storage;
     HQUIC connection = nullptr;
     uint64_t connection_id = 0;
     uint64_t size = 0; ///< bytes counted against the connection's queue
     bool released = false;
+
+    // Nothing to destroy: the storage is freed as it was allocated
+    static void Destroy(SendContext *send) noexcept
+    {
+        static_assert(std::is_trivially_destructible_v<SendContext>, "Destroy frees the storage without running a destructor");
+        ::operator delete(send);
+    }
+
+    using Pointer = std::unique_ptr<SendContext, void (*)(SendContext *) noexcept>;
+
+    static Pointer Create(const uint8_t *data, uint32_t size)
+    {
+        Pointer send(new (::operator new(sizeof(SendContext) + size)) SendContext(), &Destroy);
+        auto *bytes = reinterpret_cast<uint8_t *>(send.get() + 1);
+        if(size != 0)
+            std::memcpy(bytes, data, size);
+        send->buffer.Buffer = bytes;
+        send->buffer.Length = size;
+        return send;
+    }
 };
 
 
@@ -489,12 +511,7 @@ bool NetworkTransportQUIC::SendDatagram(HQUIC connection, uint64_t connection_id
     if(size > std::numeric_limits<uint32_t>::max())
         return false;
 
-    auto send = std::make_unique<SendContext>();
-    send->storage = std::make_unique<uint8_t[]>(std::max<uint64_t>(size, 1));
-    if(size != 0)
-        std::memcpy(send->storage.get(), data, static_cast<size_t>(size));
-    send->buffer.Buffer = send->storage.get();
-    send->buffer.Length = static_cast<uint32_t>(size);
+    SendContext::Pointer send = SendContext::Create(data, static_cast<uint32_t>(size));
     send->size = size;
     HQUIC stream = nullptr;
     if(!Reserve(connection, connection_id, *send, stream))
@@ -520,11 +537,7 @@ bool NetworkTransportQUIC::SendOnStream(HQUIC connection, uint64_t connection_id
     if(records > std::numeric_limits<uint32_t>::max())
         return false;
 
-    auto send = std::make_unique<SendContext>();
-    send->storage = std::make_unique<uint8_t[]>(std::max<uint64_t>(records, 1));
-    std::memcpy(send->storage.get(), data + sizeof(ContainerHeader), static_cast<size_t>(records));
-    send->buffer.Buffer = send->storage.get();
-    send->buffer.Length = static_cast<uint32_t>(records);
+    SendContext::Pointer send = SendContext::Create(data + sizeof(ContainerHeader), static_cast<uint32_t>(records));
     send->size = records;
     HQUIC stream = nullptr;
     if(!Reserve(connection, connection_id, *send, stream))
@@ -620,7 +633,7 @@ void NetworkTransportQUIC::EndSend(HQUIC connection)
             _api->StreamClose(stream);
         _api->ConnectionClose(connection);
     }
-    _condition.notify_all();
+    WakeWaiters();
 }
 
 
@@ -638,9 +651,7 @@ void NetworkTransportQUIC::DeleteSend(SendContext *send)
             found->second->queued -= send->size;
     }
     if(release)
-    {
-        const std::unique_ptr<SendContext> owned(send);
-    }
+        SendContext::Destroy(send);
 }
 
 
@@ -648,13 +659,14 @@ void NetworkTransportQUIC::Forget(HQUIC connection)
 {
     std::scoped_lock lock(_mutex);
     _connections.erase(connection);
-    _condition.notify_all();
+    WakeWaiters();
 }
 
 
 void NetworkTransportQUIC::Retire(HQUIC connection)
 {
     HQUIC stream = nullptr;
+    bool closed = false;
     {
         std::scoped_lock lock(_mutex);
         const auto found = _connections.find(connection);
@@ -666,18 +678,21 @@ void NetworkTransportQUIC::Retire(HQUIC connection)
         state.stream_ready = false;
         state.shutdown_complete = true;
         state.close_when_idle = true;
-        if(state.sends != 0)
-            return;
-        stream = state.stream;
-        _connections.erase(found);
+        // A send still holds the handle; EndSend closes it. The connect thread waits for the shutdown itself.
+        closed = state.sends == 0;
+        if(closed)
+        {
+            stream = state.stream;
+            _connections.erase(found);
+        }
     }
-    if(_api != nullptr)
+    if(closed && _api != nullptr)
     {
         if(stream != nullptr)
             _api->StreamClose(stream);
         _api->ConnectionClose(connection);
     }
-    _condition.notify_all();
+    WakeWaiters();
 }
 
 
@@ -700,9 +715,16 @@ void NetworkTransportQUIC::Abandon(HQUIC connection)
             shutdown = true;
         }
     }
-    _condition.notify_all();
+    WakeWaiters();
     if(shutdown)
         _api->ConnectionShutdown(connection, QUIC_CONNECTION_SHUTDOWN_FLAG_NONE, 0);
+}
+
+
+void NetworkTransportQUIC::WakeWaiters()
+{
+    _wakeups.fetch_add(1);
+    _condition.notify_all();
 }
 
 
@@ -823,7 +845,7 @@ void NetworkTransportQUIC::ReleaseConfiguration()
 {
     std::scoped_lock lock(_mutex);
     --_configurationUsers;
-    _condition.notify_all();
+    WakeWaiters();
 }
 
 
@@ -980,38 +1002,40 @@ void NetworkTransportQUIC::Start()
 }
 
 
-void NetworkTransportQUIC::RequestStop(std::vector<HQUIC> &connections, HQUIC &listener)
+// Resumes after previous; connections added once stop is requested are shut down by the code that adds them.
+HQUIC NetworkTransportQUIC::RequestStop(HQUIC &listener, HQUIC previous)
 {
     std::scoped_lock lock(_mutex);
     _stopRequested = true;
     if(_api == nullptr)
-        return;
+        return nullptr;
     if(!_listenerStopped && _listener != nullptr)
     {
         listener = _listener;
         _listenerStopped = true;
     }
-    for(const auto &[handle, connection] : _connections)
+    for(auto entry = previous == nullptr ? _connections.begin() : _connections.upper_bound(previous); entry != _connections.end(); ++entry)
     {
-        Connection &state = *connection;
+        Connection &state = *entry->second;
         if(!state.accepted || state.stop_sent || state.close_when_idle || state.shutdown_complete)
             continue;
         state.stop_sent = true;
         state.sends += 1;
-        connections.push_back(handle);
+        return entry->first;
     }
+    return nullptr;
 }
 
 
+// Runs from the destructor, so it takes one connection per pass instead of allocating a list.
 void NetworkTransportQUIC::Stop()
 {
-    std::vector<HQUIC> connections;
     HQUIC listener = nullptr;
-    RequestStop(connections, listener);
-    _condition.notify_all();
+    HQUIC connection = RequestStop(listener, nullptr);
+    WakeWaiters();
     if(listener != nullptr)
         _api->ListenerStop(listener);
-    for(HQUIC connection : connections)
+    for(; connection != nullptr; connection = RequestStop(listener, connection))
     {
         _api->ConnectionShutdown(connection, QUIC_CONNECTION_SHUTDOWN_FLAG_SILENT, 0);
         EndSend(connection);
@@ -1046,11 +1070,14 @@ NetworkTransportQUIC::CallbackPin::CallbackPin(NetworkTransportQUIC &transport)
 }
 
 
+// Only Join() waits for the callbacks to end, and only once a stop was requested. A state change
+// that another waiter is after wakes it where it is made.
 NetworkTransportQUIC::CallbackPin::~CallbackPin()
 {
     std::scoped_lock lock(_transport._mutex);
     --_transport._callbacks;
-    _transport._condition.notify_all();
+    if(_transport._stopRequested)
+        _transport.WakeWaiters();
 }
 
 
@@ -1438,10 +1465,11 @@ QUIC_STATUS NetworkTransportQUIC::OnConnection(HQUIC connection, QUIC_CONNECTION
 
         if(finished_send != nullptr)
             DeleteSend(finished_send);
+        // The events of single datagrams change nothing a waiter is after
         if(retire)
             Retire(connection);
-        else
-            _condition.notify_all();
+        else if(event.Type != QUIC_CONNECTION_EVENT_DATAGRAM_SEND_STATE_CHANGED && event.Type != QUIC_CONNECTION_EVENT_DATAGRAM_RECEIVED)
+            WakeWaiters();
         if(!log.empty())
             Log(log);
         if(announce_up && _handlers.connection)
@@ -1528,14 +1556,10 @@ void NetworkTransportQUIC::StartStream(HQUIC connection)
 // Sends this direction's container header, after which the connection is ready for payload records
 void NetworkTransportQUIC::StreamStarted(HQUIC stream)
 {
-    auto header = std::make_unique<SendContext>();
     ContainerHeader container{};
     std::memcpy(container.identifier, NST_CONTAINER_ID.data(), NST_CONTAINER_ID.size());
     container.container_version = CONTAINER_VERSION;
-    header->storage = std::make_unique<uint8_t[]>(sizeof(container));
-    std::memcpy(header->storage.get(), &container, sizeof(container));
-    header->buffer.Buffer = header->storage.get();
-    header->buffer.Length = sizeof(container);
+    SendContext::Pointer header = SendContext::Create(reinterpret_cast<const uint8_t *>(&container), sizeof(container));
     HQUIC connection = nullptr;
     {
         std::scoped_lock lock(_mutex);
@@ -1567,7 +1591,7 @@ void NetworkTransportQUIC::StreamStarted(HQUIC stream)
         peer.connection = state->id;
         announce = AnnounceLocked(*state, log);
     }
-    _condition.notify_all();
+    WakeWaiters();
     if(!log.empty())
         Log(log);
     if(announce && _handlers.connection)

@@ -72,6 +72,12 @@ std::atomic<int> receive_failure{ 0 };
 std::atomic<int> accept_failure{ 0 };
 std::atomic<size_t> gateway_receive_calls{ 0 };
 
+// While a test records them, the datagrams the gateway sends are kept here in place of the socket,
+// where a reader that falls behind would lose them
+std::atomic<bool> record_sends{ false };
+std::mutex recorded_sends_mutex;
+std::vector<std::vector<uint8_t>> recorded_sends;
+
 struct ReceiveBufferBehavior
 {
     bool active = false;
@@ -164,6 +170,34 @@ public:
 private:
     std::ostringstream _captured;
     std::streambuf *_original;
+};
+
+class RecordedSends
+{
+public:
+    RecordedSends()
+    {
+        const std::scoped_lock lock(recorded_sends_mutex);
+        recorded_sends.clear();
+        record_sends = true;
+    }
+
+    ~RecordedSends()
+    {
+        record_sends = false;
+        const std::scoped_lock lock(recorded_sends_mutex);
+        recorded_sends.clear();
+    }
+
+    RecordedSends(const RecordedSends &) = delete;
+    RecordedSends &operator=(const RecordedSends &) = delete;
+
+    // Every datagram sent since the last call, in the order of the sends
+    std::vector<std::vector<uint8_t>> Take() const
+    {
+        const std::scoped_lock lock(recorded_sends_mutex);
+        return std::exchange(recorded_sends, {});
+    }
 };
 
 class SocketBehaviorGuard
@@ -1243,7 +1277,16 @@ extern "C" ssize_t __wrap_send(int socket_fd, const void *message, size_t length
 
 extern "C" ssize_t __wrap_sendto(int socket_fd, const void *message, size_t length, int flags, const sockaddr *address, socklen_t address_length)
 {
-    return injected_send(length, [&] { return __real_sendto(socket_fd, message, length, flags, address, address_length); });
+    return injected_send(length,
+        [&]
+        {
+            if(!record_sends.load())
+                return __real_sendto(socket_fd, message, length, flags, address, address_length);
+            const auto *bytes = static_cast<const uint8_t *>(message);
+            const std::scoped_lock lock(recorded_sends_mutex);
+            recorded_sends.emplace_back(bytes, bytes + length);
+            return static_cast<ssize_t>(length);
+        });
 }
 
 
@@ -2798,6 +2841,80 @@ TEST_CASE("Gateway dispatch splits a cached manifest into transport sized batche
 #endif
 }
 
+TEST_CASE("Gateway dispatch fills every cached manifest batch to the transport size", "[gateway][manifest][network]")
+{
+    SocketBehaviorGuard behavior;
+    BoundSocket output = BindLoopback(AF_INET);
+    nst::gateway::Runtime runtime(RuntimeConfig(output.endpoint, {
+                                                                     { "127.0.0.1", 0 }
+    }));
+    // Devices whose sensors differ much in size, so that neighboring batches hold different numbers of
+    // sensors and the search for a batch has to move away from the size of the batch before it
+    nst::gateway::ManifestCache reference;
+    size_t sensors = 0;
+    for(uint64_t device = 1; device <= 8; ++device)
+    {
+        const std::string path = "/redfish/v1/Chassis/" + std::string(device % 2 == 0 ? 300 : 8, 'p');
+        for(size_t part = 0; part < 4; ++part)
+        {
+            std::vector<int32_t> ids;
+            for(int32_t index = 0; index < 100; ++index)
+                ids.push_back(static_cast<int32_t>(part) * 100 + index);
+            const auto input = MakeContainer({
+                { nst::IANA_OCP_ID, nst::PAYLOAD_TYPE_SENSOR_MANIFEST_V1, BuildDetailedManifest(ids, device, "model", protocol::PLDMSensorUnits_DegreesC, path + std::to_string(part)) }
+            });
+            ObserveContainer(reference, input);
+            SendTo(runtime.BoundInput(0).endpoint, input);
+            runtime.ForwardOne(0);
+            CHECK(ReceiveFrom(output.socket.Get()).data == input);
+            sensors += ids.size();
+        }
+    }
+
+    // The batches are recorded where the gateway sends them: a socket would not hold all of them, and
+    // a reader that falls behind the sender would lose some
+    RecordedSends recorded;
+    runtime.DispatchCachedManifest();
+    const std::vector<std::vector<uint8_t>> packets = recorded.Take();
+    const auto snapshot = reference.TakeSnapshot();
+    REQUIRE(snapshot.sensors.size() == sensors);
+    const size_t maximum_size = std::numeric_limits<uint16_t>::max() - 40 - 8 - sizeof(nst::ContainerHeader) - sizeof(nst::PayloadHeader);
+    std::vector<size_t> counts;
+    size_t begin = 0;
+    for(const std::vector<uint8_t> &packet : packets)
+    {
+        const size_t count = VerifiedManifest(packet)->sensors()->size();
+        REQUIRE(count >= 1);
+        REQUIRE(begin + count <= sensors);
+        // The batch is the snapshot's next sensors, built as before
+        const auto expected = nst::gateway::ManifestCache::BuildPayload(snapshot, begin, begin + count, maximum_size);
+        REQUIRE(expected);
+        CHECK(packet
+              == MakeContainer({
+                  { nst::IANA_OCP_ID, nst::PAYLOAD_TYPE_SENSOR_MANIFEST_V1, *expected }
+        }));
+        // and one more sensor would not have fit
+        if(begin + count < sensors)
+            CHECK_FALSE(nst::gateway::ManifestCache::BuildPayload(snapshot, begin, begin + count + 1, maximum_size).has_value());
+        counts.push_back(count);
+        begin += count;
+    }
+    // Together the batches are the whole snapshot
+    REQUIRE(begin == sensors);
+    REQUIRE(counts.size() >= 4);
+    // The batches really differ in size, both ways
+    bool grew = false;
+    bool shrank = false;
+    for(size_t index = 1; index + 1 < counts.size(); ++index)
+    {
+        grew = grew || counts[index] > counts[index - 1] + 8;
+        shrank = shrank || counts[index] + 8 < counts[index - 1];
+    }
+    CHECK(grew);
+    CHECK(shrank);
+}
+
+
 TEST_CASE("Gateway cached manifest dispatch reports an oversized sensor", "[gateway][manifest][network]")
 {
     SocketBehaviorGuard behavior;
@@ -2822,6 +2939,66 @@ TEST_CASE("Gateway cached manifest dispatch reports an oversized sensor", "[gate
     SendTo(runtime.BoundInput(0).endpoint, input);
     runtime.ForwardOne(0);
     CHECK_THROWS_WITH(runtime.DispatchCachedManifest(), Catch::Matchers::ContainsSubstring("single cached sensor manifest exceeds"));
+}
+
+TEST_CASE("Gateway cached manifest dispatch reports an oversized sensor that follows a full batch", "[gateway][manifest][network]")
+{
+    SocketBehaviorGuard behavior;
+    BoundSocket output = BindLoopback(AF_INET);
+    nst::gateway::Runtime runtime(RuntimeConfig(output.endpoint, {
+                                                                     { "127.0.0.1", 0 }
+    }));
+    nst::gateway::ManifestCache reference;
+    // The gateway caches every manifest and forwards the ones its output can carry
+    const auto observe = [&](const std::vector<uint8_t> &manifest, bool forwarded)
+    {
+        const auto input = MakeContainer({
+            { nst::IANA_OCP_ID, nst::PAYLOAD_TYPE_SENSOR_MANIFEST_V1, manifest }
+        });
+        REQUIRE(input.size() <= 65507);
+        ObserveContainer(reference, input);
+        SendTo(runtime.BoundInput(0).endpoint, input);
+        runtime.ForwardOne(0);
+        if(forwarded)
+            CHECK(ReceiveFrom(output.socket.Get()).data == input);
+    };
+
+    // A hundred small sensors, one whose rebuilt manifest just exceeds the largest UDP payload (sized
+    // as in the case above), and a hundred small ones again
+    std::vector<int32_t> ids;
+    for(int32_t id = 0; id < 100; ++id)
+        ids.push_back(id);
+    observe(BuildDetailedManifest(ids, 1, "model"), true);
+    constexpr size_t TARGET_SIZE = 65480;
+    size_t length = TARGET_SIZE - 200;
+    auto oversized = BuildDetailedManifest({ 4 }, 2, std::string(length, 'm'));
+    nst::gateway::ManifestCache probe;
+    probe.Observe(nst::IANA_OCP_ID, nst::PAYLOAD_TYPE_SENSOR_MANIFEST_V1, oversized.data(), static_cast<uint16_t>(oversized.size()));
+    const auto probed = nst::gateway::ManifestCache::BuildPayload(probe.TakeSnapshot(), 0, 1, std::numeric_limits<size_t>::max());
+    REQUIRE(probed);
+    length += TARGET_SIZE - probed->size();
+    observe(BuildDetailedManifest({ 4 }, 2, std::string(length, 'm')), false);
+    observe(BuildDetailedManifest(ids, 3, "model"), true);
+
+    const auto snapshot = reference.TakeSnapshot();
+    REQUIRE(snapshot.sensors.size() == 201);
+    const size_t maximum_size = std::numeric_limits<uint16_t>::max() - 40 - 8 - sizeof(nst::ContainerHeader) - sizeof(nst::PayloadHeader);
+    const auto first_batch = nst::gateway::ManifestCache::BuildPayload(snapshot, 0, 100, maximum_size);
+    REQUIRE(first_batch);
+    REQUIRE_FALSE(nst::gateway::ManifestCache::BuildPayload(snapshot, 100, 101, maximum_size).has_value());
+    REQUIRE(nst::gateway::ManifestCache::BuildPayload(snapshot, 101, 201, maximum_size).has_value());
+
+    // The first batch ends before the oversized sensor. The search for the second one starts at the
+    // hundred sensors of the first and has to come down to a single sensor before it gives up.
+    // What the gateway sends is recorded in place of the socket, so that exactly the first batch shows
+    RecordedSends recorded;
+    CHECK_THROWS_WITH(runtime.DispatchCachedManifest(), Catch::Matchers::ContainsSubstring("single cached sensor manifest exceeds"));
+    const std::vector<std::vector<uint8_t>> packets = recorded.Take();
+    REQUIRE(packets.size() == 1);
+    CHECK(packets[0]
+          == MakeContainer({
+              { nst::IANA_OCP_ID, nst::PAYLOAD_TYPE_SENSOR_MANIFEST_V1, *first_batch }
+    }));
 }
 
 #ifndef NST_DISABLE_QUIC

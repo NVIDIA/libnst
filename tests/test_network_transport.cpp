@@ -254,6 +254,133 @@ TEST_CASE("UDP transports deliver every payload of a datagram and drop malformed
 }
 
 
+TEST_CASE("UDP transports hand a container's records to the container handler in one call", "[network]")
+{
+    std::mutex mutex;
+    std::condition_variable condition;
+    std::vector<Bytes> containers;
+    size_t payloads = 0;
+    nst::NetworkHandlers handlers;
+    handlers.receive = [&](const NetworkPeer &, uint32_t, uint32_t, const uint8_t *, uint16_t)
+    {
+        std::scoped_lock lock(mutex);
+        ++payloads;
+    };
+    handlers.container = [&](const NetworkPeer &, const uint8_t *records, size_t size)
+    {
+        std::scoped_lock lock(mutex);
+        containers.emplace_back(records, records + size);
+        condition.notify_all();
+    };
+    NetworkTransportUDP listener(
+        UdpEndpoint{
+            Role::LISTEN, nst::network::Endpoint{ "127.0.0.1", 0 },
+             UdpOptions()
+    },
+        std::move(handlers));
+    listener.Start();
+
+    nst::network::FileDescriptor sender(socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0));
+    REQUIRE(sender);
+    sockaddr_in address{};
+    address.sin_family = AF_INET;
+    address.sin_port = htons(listener.Bound()[0].endpoint.port);
+    address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    const auto send_datagram = [&](const Bytes &datagram)
+    { REQUIRE(sendto(sender.Get(), datagram.data(), datagram.size(), 0, reinterpret_cast<const sockaddr *>(&address), sizeof(address)) == static_cast<ssize_t>(datagram.size())); };
+
+    // A malformed datagram reaches neither handler
+    Bytes truncated = Datagram({
+        { 1, 2, 3 }
+    });
+    truncated.pop_back();
+    send_datagram(truncated);
+    const Bytes three = Datagram({
+        { 0xa1 },
+        { 0xb1, 0xb2 },
+        { 0xc1 }
+    });
+    const Bytes one = Datagram({
+        { 0xd1, 0xd2, 0xd3 }
+    });
+    send_datagram(three);
+    send_datagram(one);
+
+    std::unique_lock lock(mutex);
+    REQUIRE(condition.wait_for(lock, std::chrono::seconds(5), [&] { return containers.size() == 2; }));
+    // The records as they were sent, without the container header, and no call per payload
+    CHECK(containers[0] == Bytes(three.begin() + sizeof(nst::ContainerHeader), three.end()));
+    CHECK(containers[1] == Bytes(one.begin() + sizeof(nst::ContainerHeader), one.end()));
+    CHECK(payloads == 0);
+}
+
+
+TEST_CASE("A transport keeps the storage of its container and empties it after every dispatch", "[network]")
+{
+    class Recorder final : public NetworkTransport
+    {
+    public:
+        uint64_t GetPacketSize() const override
+        {
+            return 2000;
+        }
+
+        void SetPacketSize(uint64_t) override
+        {
+            // The size is fixed
+        }
+
+        std::vector<const uint8_t *> storage;
+        std::vector<Bytes> containers;
+        bool fail = false;
+        bool refuse = false;
+
+    protected:
+        bool SendContainer(const NetworkPeer *, const uint8_t *data, uint64_t size) override
+        {
+            storage.push_back(data);
+            containers.emplace_back(data, data + size);
+            if(fail)
+                throw std::runtime_error("send failed");
+            return !refuse;
+        }
+    };
+    Recorder transport;
+    const size_t framing = sizeof(nst::ContainerHeader) + sizeof(nst::PayloadHeader);
+    const Bytes large(800, 0xa5);
+    const Bytes small(700, 0x5a);
+
+    REQUIRE(SendPayload(transport, large));
+    REQUIRE(SendPayload(transport, small));
+    REQUIRE(transport.containers.size() == 2);
+    CHECK(transport.containers[1].size() == framing + small.size());
+    // The second container fits the storage of the first, so nothing was allocated for it
+    CHECK(transport.storage[1] == transport.storage[0]);
+
+    // A send that throws leaves no payload behind
+    transport.fail = true;
+    CHECK_THROWS_WITH(SendPayload(transport, Bytes{ 1, 2, 3 }), "send failed");
+    transport.fail = false;
+    CHECK(transport.DispatchPayloads());
+    REQUIRE(transport.containers.size() == 3);
+    REQUIRE(SendPayload(transport, small));
+    REQUIRE(transport.containers.size() == 4);
+    CHECK(transport.containers[3] == transport.containers[1]);
+    CHECK(transport.storage[3] == transport.storage[0]);
+
+    // Nor does a send that the transport refuses, the way a peer that left is reported
+    transport.refuse = true;
+    CHECK_FALSE(SendPayload(transport, large));
+    transport.refuse = false;
+    CHECK(transport.DispatchPayloads());
+    REQUIRE(transport.containers.size() == 5);
+    REQUIRE(SendPayload(transport, small));
+    REQUIRE(transport.containers.size() == 6);
+    CHECK(transport.containers[5] == transport.containers[1]);
+    CHECK(transport.storage[5] == transport.storage[0]);
+}
+
+
 TEST_CASE("TCP transports created from URIs exchange payloads and replies", "[network]")
 {
     const auto reservation = nst::test::ReserveLoopbackPort();

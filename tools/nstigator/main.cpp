@@ -34,7 +34,7 @@ static std::atomic<bool> g_nstigator_stop = false;
 
 static void nstigator_on_signal(int)
 {
-    g_nstigator_stop.store(true, std::memory_order_relaxed);
+    g_nstigator_stop.store(true);
 }
 
 namespace
@@ -44,6 +44,8 @@ constexpr uint16_t kDefaultQAPort = 29437;
 constexpr uint32_t kDeviceSchemaId = 1;
 constexpr uint64_t kDeviceId = 1;
 constexpr auto TCP_MANIFEST_INTERVAL = std::chrono::seconds(5);
+// After a stall, a paced burst makes up at most this many dispatches back-to-back.
+constexpr int PACE_MAX_CATCH_UP = 32;
 // The HMC device of schema_db/nvidia-5703.json; its schema ID binds it to the root instance.
 constexpr uint32_t kHmcSchemaId = 393473;
 constexpr uint64_t kAutoManifestIntervalMs = 500;
@@ -93,7 +95,7 @@ void print_usage(const char *argv0)
               << "  --count <count>             Count of dispatches (default: 12000)" << std::endl
               << "  --case <case>               Case number for throughput mode (1..6)" << std::endl
               << "  --seconds <seconds>         Seconds to run soak or actuation mode (default: 60)" << std::endl
-              << "  --rate <rate>               Dispatches per second (burst: unlimited; soak: 500)" << std::endl
+              << "  --rate <rate>               Dispatches per second (burst, throughput, latency: unlimited; soak: 500)" << std::endl
               << "  --soak-manifest-every <N>   Extra DispatchManifest every N payload iterations (0 = no iteration-based refresh)" << std::endl
               << "  --system-uuid <uuid>        Send telemetry as type 3 aggregates with this system UUID" << std::endl
               << "  --auto-send                 burst: let the worker dispatch telemetry and manifests" << std::endl
@@ -728,6 +730,10 @@ void run_timed_burst(const app_config &cfg, uint64_t count, uint64_t manifest_ev
     uint64_t failed_dispatches = 0;
     uint64_t mid_manifest_datagrams = 0;
     auto nextManifest = std::chrono::steady_clock::now() + TCP_MANIFEST_INTERVAL;
+    // Absolute deadlines keep the requested rate: a relative sleep loses the kernel's timer slack on every wakeup.
+    const bool paced = cfg.rate.has_value();
+    const auto interval = std::chrono::duration_cast<std::chrono::steady_clock::duration>(std::chrono::duration<double>(paced ? 1.0 / static_cast<double>(*cfg.rate) : 0.0));
+    auto nextDispatch = std::chrono::steady_clock::now();
     for(uint64_t i = 0; i < count; ++i)
     {
         // Refresh TCP metadata after reconnects even when no iteration cadence was requested; the worker refreshes it with --auto-send.
@@ -752,8 +758,11 @@ void run_timed_burst(const app_config &cfg, uint64_t count, uint64_t manifest_ev
             else
                 ++failed_dispatches;
         }
-        if(cfg.mode == "burst" && cfg.rate.has_value())
-            std::this_thread::sleep_for(std::chrono::duration<double>(1.0 / static_cast<double>(*cfg.rate)));
+        if(paced)
+        {
+            nextDispatch = std::max(nextDispatch + interval, std::chrono::steady_clock::now() - PACE_MAX_CATCH_UP * interval);
+            std::this_thread::sleep_until(nextDispatch);
+        }
     }
     if(cfg.auto_send)
     {
@@ -946,7 +955,7 @@ void run_actuation(const app_config &cfg)
     nst->SetConfig(nst::ConfigKey::ACTUATION_ENDPOINT_URL, endpoint_url(cfg, "tcp"));
     std::cout << fmt::format("nstigator_actuation_ready device_id={}\n", cfg.device_id) << std::flush;
     const auto end = std::chrono::steady_clock::now() + std::chrono::seconds(cfg.soak_seconds);
-    while(!g_nstigator_stop.load(std::memory_order_relaxed) && std::chrono::steady_clock::now() < end)
+    while(!g_nstigator_stop.load() && std::chrono::steady_clock::now() < end)
         std::this_thread::sleep_for(std::chrono::milliseconds(50));
 }
 

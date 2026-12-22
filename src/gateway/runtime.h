@@ -134,6 +134,8 @@ private:
     void OutputReady(uint64_t generation, bool ready);
     const char *SendCachedManifest(); ///< null once sent, otherwise why it was not
     NetworkHandlers InputHandlers(Input &input);
+    void ReceiveContainer(Input &input, const NetworkPeer &peer, const uint8_t *records, size_t size);
+    void ForwardBatch(Input &input, size_t socket_index);
     void ReceivePayload(Input &input, const NetworkPeer &peer, uint32_t iana_id, uint32_t payload_type_id, const uint8_t *data, uint16_t size);
     void ProcessPayload(uint32_t iana_id, uint32_t payload_type_id, const uint8_t *data, uint16_t size, const std::string &input_description, Aggregator *aggregator);
     void RecordFailure(std::exception_ptr failure) noexcept;

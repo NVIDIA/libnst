@@ -617,7 +617,10 @@ The C API offers the same through `nst_device_set_power_knobs()`,
 - **Announcement.** On every connection libnst sends an
   `ActuationAnnouncement` (NVIDIA `5703`, type `2001`) listing every knob of
   every device with its type and locator. Changing knobs or removing a device
-  while connected sends a new announcement.
+  while connected sends a new announcement. With no knobs registered libnst
+  announces nothing, so a channel that connects before the knobs are registered
+  stays silent until they are; an empty announcement is sent only to withdraw
+  the last announced knobs.
 - **Requests.** For each knob of an `ActuationRequest` (type `2002`) libnst
   finds the registered device, type and locator, and calls the callback for
   that device and type with the locator and watts. The `knobs_version` of an

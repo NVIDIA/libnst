@@ -59,9 +59,12 @@ expect_five_payloads() {
   return 0
 }
 
-# A sender the receiver must refuse gives up after its connection deadline and delivers nothing.
+# expect_refused [STATUS...]: a refused sender delivers nothing and exits with one of STATUS
+# (default 2: it gives up after its connection deadline).
 expect_refused() {
-  wait_bg "${LAST_PID}" 2
+  local allowed="${*:-2}" status=0
+  wait "${LAST_PID}" || status=$?
+  [[ " ${allowed} " == *" ${status} "* ]] || die "sender ${LAST_PID} exited ${status}, expected one of: ${allowed}"
   drain_and_stop "${receiverPid}"
   expect_summary receiver "total payloads" 0
   return 0
@@ -92,11 +95,13 @@ start_bg sender 20 "${NSTIGATOR}" burst --count 5 --transport quic --quic-mode s
 expect_refused
 pass "PASS: libnst refuses a QUIC server its CA did not sign"
 
-# Mutual TLS: a client without a certificate is refused.
+# Mutual TLS: a client without a certificate is refused. A TLS 1.3 client completes its handshake
+# before the server checks its certificate, so it may queue the burst and exit 0 before the refusal
+# arrives; the receiver must still accept nothing.
 start_quic_receiver stream --ca "${CERTS}/ca.pem"
 start_bg sender 20 "${NSTIGATOR}" burst --count 5 --transport quic --quic-mode stream --server-name localhost \
   --host 127.0.0.1 --port "${NSTIGATOR_PORT}" --ca "${CERTS}/ca.pem"
-expect_refused
+expect_refused 0 2
 pass "PASS: a QUIC listener with a CA refuses a client without a certificate"
 
 # The gateway's QUIC output carries UDP input traffic in both modes.

@@ -4,6 +4,7 @@
 #pragma once
 
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
@@ -151,8 +152,9 @@ private:
     void DeleteSend(SendContext *send);
     void Retire(HQUIC connection);
     void Forget(HQUIC connection);
+    void WakeWaiters(); ///< wakes the connect thread, Join() and ReplaceTls() to look at the state again
     void Log(const std::string &message) const;
-    void RequestStop(std::vector<HQUIC> &connections, HQUIC &listener);
+    HQUIC RequestStop(HQUIC &listener, HQUIC previous);
     bool StopRequested() const;
 
     // cpp:S5008: MsQuic callbacks require an opaque context pointer.
@@ -189,6 +191,7 @@ private:
 
     mutable std::mutex _mutex;
     std::condition_variable _condition;
+    std::atomic<uint64_t> _wakeups{ 0 }; ///< times the waiters were woken, for the tests
     std::map<HQUIC, std::unique_ptr<Connection>> _connections;
     int _callbacks = 0;
     uint64_t _nextConnectionId = 1;

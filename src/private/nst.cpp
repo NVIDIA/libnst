@@ -300,6 +300,7 @@ Device *NstP::AddDevice(uint32_t iana_id, uint32_t schema_id, uint64_t device_id
         return existing->get();
 
     _devices.push_back(std::make_unique<DeviceP>(this, urn));
+    _devices.back()->_sequence = _next_device_sequence++;
     return _devices.back().get();
 }
 
@@ -325,6 +326,7 @@ void NstP::RemoveDevice(Device *device)
     std::scoped_lock lock(_state_mutex);
     const auto existing = find_device();
     _manifest_manager->RemoveDevice(urn);
+    _pending_devices.erase(std::remove(_pending_devices.begin(), _pending_devices.end(), existing->get()), _pending_devices.end());
     _devices.erase(existing);
     ManifestModifiedLocked();
     RefreshTelemetryDeadlineLocked(false);
@@ -465,8 +467,11 @@ bool NstP::DispatchLocked()
     }
 
     ClearLocked();
-    _telemetry_deadline.reset();
-    _worker_cv.notify_one();
+    if(_telemetry_deadline)
+    {
+        _telemetry_deadline.reset();
+        WakeWorkerLocked();
+    }
     return true;
 }
 
@@ -539,20 +544,33 @@ bool NstP::ManifestEligibleLocked() const
 
 void NstP::RefreshTelemetryDeadlineLocked(bool reset)
 {
+    const Deadline previous = _telemetry_deadline;
     if(!TelemetryEligibleLocked())
         _telemetry_deadline.reset();
     else if(reset || !_telemetry_deadline)
         _telemetry_deadline = Clock::now() + std::chrono::milliseconds(_telemetry_interval_ms);
-    _worker_cv.notify_one();
+    if(_telemetry_deadline != previous)
+        WakeWorkerLocked();
 }
 
 
 void NstP::RefreshManifestDeadlineLocked(bool reset)
 {
+    const Deadline previous = _manifest_deadline;
     if(!ManifestEligibleLocked())
         _manifest_deadline.reset();
     else if(reset || !_manifest_deadline)
         _manifest_deadline = Clock::now() + std::chrono::milliseconds(_manifest_interval_ms);
+    if(_manifest_deadline != previous)
+        WakeWorkerLocked();
+}
+
+
+void NstP::WakeWorkerLocked()
+{
+    // The worker sleeps until the earlier deadline and reads both again when it wakes. Deadlines change
+    // only under _state_mutex, so a sleeping worker has to be woken only when one of them changed.
+    ++_worker_wakeups;
     _worker_cv.notify_one();
 }
 
@@ -617,10 +635,12 @@ void NstP::WorkerThreadFunc() noexcept
         if(_telemetry_deadline && (!next_deadline || *_telemetry_deadline < *next_deadline))
             next_deadline = _telemetry_deadline;
 
+        _worker_sleep_deadline = next_deadline;
         if(next_deadline)
             _worker_cv.wait_until(lock, *next_deadline);
         else
             _worker_cv.wait(lock, [this] { return _worker_stop || _manifest_deadline || _telemetry_deadline; });
+        _worker_sleep_deadline.reset();
 
         if(_worker_stop)
             break;
@@ -669,64 +689,111 @@ std::string_view NstP::ConfigKeyToString(ConfigKey key)
 }
 
 
-bool NstP::PacketFitsTransportLocked() const
+void NstP::MarkPendingLocked(DeviceP *device)
 {
+    if(device->_pending)
+        return;
+    const auto position = std::lower_bound(_pending_devices.begin(), _pending_devices.end(), device, [](const DeviceP *a, const DeviceP *b) { return a->_sequence < b->_sequence; });
+    _pending_devices.insert(position, device);
+    // Set last: a failed insert must not leave the device marked but unlisted
+    device->_pending = true;
+}
+
+
+bool NstP::PacketFitsTransportLocked(DeviceP *touched)
+{
+    // The caller takes the candidate back out of touched unless this returns true, so the payload of
+    // touched is left marked stale on every other way out
+    struct StalePayload
+    {
+        explicit StalePayload(DeviceP *d)
+            : device(d)
+        {
+        }
+        StalePayload(const StalePayload &) = delete;
+        StalePayload &operator=(const StalePayload &) = delete;
+        StalePayload(StalePayload &&) = delete;
+        StalePayload &operator=(StalePayload &&) = delete;
+        ~StalePayload()
+        {
+            if(device && !keep)
+                device->_payload_valid = false;
+        }
+
+        DeviceP *device;
+        bool keep = false;
+    };
+    StalePayload stale{ touched };
+
+    if(touched)
+    {
+        MarkPendingLocked(touched);
+        touched->_payload_valid = false;
+    }
     if(!_transport)
         throw_error("transport not initialized - set ENDPOINT_URL first");
 
     uint64_t packet_size = sizeof(ContainerHeader);
-    flatbuffers::FlatBufferBuilder builder;
     if(_system_uuid)
     {
-        const auto aggregate = BuildAggregateTimeseriesFB(builder);
+        _builder.Clear();
+        const auto aggregate = BuildAggregateTimeseriesFB(_builder);
         if(aggregate.o != 0)
         {
-            builder.Finish(aggregate);
-            if(builder.GetSize() > std::numeric_limits<uint16_t>::max())
+            _builder.Finish(aggregate);
+            if(_builder.GetSize() > std::numeric_limits<uint16_t>::max())
                 return false;
-            packet_size += sizeof(PayloadHeader) + builder.GetSize();
+            packet_size += sizeof(PayloadHeader) + _builder.GetSize();
         }
     }
     else
     {
-        for(const auto &device : _devices)
+        // Only a device whose buffered values changed is built again; the others keep their payload
+        for(auto *device : _pending_devices)
         {
-            if(device->IsEmpty())
+            if(!device->_payload_valid)
+                RefreshPayloadLocked(*device);
+            if(device->_payload.empty())
                 continue;
-
-            builder.Clear();
-            builder.Finish(BuildTimeseriesFB(*device, builder));
-            if(builder.GetSize() > std::numeric_limits<uint16_t>::max())
+            if(device->_payload.size() > std::numeric_limits<uint16_t>::max())
                 return false;
-            packet_size += sizeof(PayloadHeader) + builder.GetSize();
+            packet_size += sizeof(PayloadHeader) + device->_payload.size();
         }
     }
 
     for(const auto &payload : _raw_payloads)
         packet_size += sizeof(PayloadHeader) + payload->_size;
 
-    return packet_size <= _transport->GetPacketSize();
+    stale.keep = packet_size <= _transport->GetPacketSize();
+    return stale.keep;
 }
 
 
 bool NstP::IsEmptyLocked() const
 {
-    return _raw_payloads.empty() && std::all_of(_devices.begin(), _devices.end(), [](const std::unique_ptr<DeviceP> &device) { return device->IsEmpty(); });
+    return _raw_payloads.empty()
+        && std::all_of(_pending_devices.begin(), _pending_devices.end(), [](const DeviceP *device) { return device->_payload_valid ? device->_payload.empty() : device->IsEmpty(); });
 }
 
 
 void NstP::ClearLocked()
 {
-    for(const auto &device : _devices)
+    for(auto *device : _pending_devices)
+    {
         device->Clear();
+        device->_pending = false;
+    }
+    _pending_devices.clear();
     _raw_payloads.clear();
 }
 
 
 flatbuffers::Offset<protocol::Timeseries> NstP::BuildTimeseriesFB(const DeviceP &device, flatbuffers::FlatBufferBuilder &builder) const
 {
-    std::vector<flatbuffers::Offset<nst::protocol::Reading>> reading_offsets;
-    for(const auto &reading : device._readings)
+    // Kept by each thread between calls: a device is built again for every value added to it
+    static thread_local std::vector<flatbuffers::Offset<nst::protocol::Reading>> reading_offsets;
+    reading_offsets.clear();
+    for(const auto *reading : device._pending_readings)
     {
         if(!reading->IsEmpty())
             reading_offsets.push_back(reading->BuildFB(builder));
@@ -752,7 +819,7 @@ flatbuffers::Offset<protocol::Timeseries> NstP::BuildTimeseriesFB(const DeviceP 
 flatbuffers::Offset<protocol::AggregateSystemReadings> NstP::BuildAggregateTimeseriesFB(flatbuffers::FlatBufferBuilder &builder) const
 {
     std::vector<flatbuffers::Offset<protocol::AggregateReading>> entries;
-    for(const auto &device : _devices)
+    for(const auto *device : _pending_devices)
     {
         if(device->IsEmpty())
             continue;
@@ -767,46 +834,50 @@ flatbuffers::Offset<protocol::AggregateSystemReadings> NstP::BuildAggregateTimes
 }
 
 
-std::vector<uint8_t> NstP::BuildTimeseriesPayload(const DeviceP &device) const
+void NstP::RefreshPayloadLocked(DeviceP &device)
 {
-    flatbuffers::FlatBufferBuilder builder;
-    builder.Finish(BuildTimeseriesFB(device, builder));
-    return std::vector<uint8_t>(builder.GetBufferPointer(), builder.GetBufferPointer() + builder.GetSize());
+    device._payload.clear();
+    if(!device.IsEmpty())
+    {
+        _builder.Clear();
+        _builder.Finish(BuildTimeseriesFB(device, _builder));
+        device._payload.assign(_builder.GetBufferPointer(), _builder.GetBufferPointer() + _builder.GetSize());
+    }
+    device._payload_valid = true;
 }
 
 
-void NstP::BufferPacketLocked() const
+void NstP::BufferPacketLocked()
 {
     if(!_transport)
         throw_error("transport not initialized - set ENDPOINT_URL first");
 
-    std::vector<std::vector<uint8_t>> device_payloads;
     uint64_t total_size = sizeof(ContainerHeader);
+    bool aggregate_payload = false;
     if(_system_uuid)
     {
-        flatbuffers::FlatBufferBuilder builder;
-        const auto aggregate = BuildAggregateTimeseriesFB(builder);
+        _builder.Clear();
+        const auto aggregate = BuildAggregateTimeseriesFB(_builder);
         if(aggregate.o != 0)
         {
-            builder.Finish(aggregate);
-            if(builder.GetSize() > std::numeric_limits<uint16_t>::max())
+            _builder.Finish(aggregate);
+            if(_builder.GetSize() > std::numeric_limits<uint16_t>::max())
                 throw_error("aggregate payload exceeds the maximum payload size");
-            total_size += sizeof(PayloadHeader) + builder.GetSize();
-            device_payloads.emplace_back(builder.GetBufferPointer(), builder.GetBufferPointer() + builder.GetSize());
+            total_size += sizeof(PayloadHeader) + _builder.GetSize();
+            aggregate_payload = true;
         }
     }
     else
     {
-        for(const auto &device : _devices)
+        for(auto *device : _pending_devices)
         {
-            if(device->IsEmpty())
+            if(!device->_payload_valid)
+                RefreshPayloadLocked(*device);
+            if(device->_payload.empty())
                 continue;
-
-            auto payload = BuildTimeseriesPayload(*device);
-            if(payload.size() > std::numeric_limits<uint16_t>::max())
+            if(device->_payload.size() > std::numeric_limits<uint16_t>::max())
                 throw_error("timeseries payload exceeds the maximum payload size");
-            total_size += sizeof(PayloadHeader) + payload.size();
-            device_payloads.push_back(std::move(payload));
+            total_size += sizeof(PayloadHeader) + device->_payload.size();
         }
     }
 
@@ -818,11 +889,15 @@ void NstP::BufferPacketLocked() const
         throw_error("packet size exceeds the maximum allowed size");
 
     bool buffered = true;
-    for(const auto &payload : device_payloads)
+    if(aggregate_payload)
+        buffered = _transport->AddPayload(IANA_NVIDIA_ID, PAYLOAD_TYPE_AGGREGATE_TIMESERIES_V1, _builder.GetBufferPointer(), static_cast<uint16_t>(_builder.GetSize()));
+    else if(!_system_uuid)
     {
-        buffered = buffered
-                && _transport->AddPayload(_system_uuid ? IANA_NVIDIA_ID : IANA_OCP_ID, _system_uuid ? PAYLOAD_TYPE_AGGREGATE_TIMESERIES_V1 : PAYLOAD_TYPE_TIMESERIES_V1, payload.data(),
-                    static_cast<uint16_t>(payload.size()));
+        for(const auto *device : _pending_devices)
+        {
+            if(!device->_payload.empty())
+                buffered = buffered && _transport->AddPayload(IANA_OCP_ID, PAYLOAD_TYPE_TIMESERIES_V1, device->_payload.data(), static_cast<uint16_t>(device->_payload.size()));
+        }
     }
     for(const auto &payload : _raw_payloads)
         buffered = buffered && _transport->AddPayload(payload->_iana_id, payload->_payload_type_id, payload->_data.get(), payload->_size);

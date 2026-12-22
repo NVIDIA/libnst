@@ -34,12 +34,31 @@ public:
         FAILED,
     };
 
+    /// One payload of a batch; data is valid during the SendBatch call
+    struct Payload
+    {
+        uint32_t iana_id = 0;
+        uint32_t payload_type_id = 0;
+        const uint8_t *data = nullptr;
+        uint16_t size = 0;
+    };
+
     virtual ~Output() = default;
 
     virtual void Start() = 0;
     /// Sends one payload; the output's transport adds the container framing and counts the dispatch
     virtual SendResult Send(uint32_t iana_id, uint32_t payload_type_id, const uint8_t *data, uint16_t size, const std::string &input_description,
         std::optional<uint64_t> upstream_generation = std::nullopt) = 0;
+    /// Sends the payloads of one received container in their order and returns how many were sent. They leave
+    /// as Send would send them one by one; an output whose wire format has no container boundaries may hand
+    /// them to its transport in one dispatch, which then sends all of them or none.
+    virtual size_t SendBatch(const Payload *payloads, size_t count, const std::string &input_description)
+    {
+        size_t sent = 0;
+        for(size_t index = 0; index < count; ++index)
+            sent += Send(payloads[index].iana_id, payloads[index].payload_type_id, payloads[index].data, payloads[index].size, input_description) == SendResult::SENT ? 1 : 0;
+        return sent;
+    }
     /// Largest payload one Send carries; 0 while the output is unavailable
     virtual size_t MaxPayloadSize() = 0;
     virtual void Stop() noexcept = 0;
@@ -58,6 +77,21 @@ protected:
     {
         if(_statistics != nullptr)
             _statistics->RecordSend(false, sizeof(ContainerHeader) + sizeof(PayloadHeader) + size);
+    }
+
+    /// Counts the payloads of one dispatch beyond the first, which the transport counted, as the
+    /// containers they would have been when sent one by one
+    void RecordBatched(bool accepted, size_t further_payloads)
+    {
+        if(_statistics == nullptr || further_payloads == 0)
+            return;
+        if(accepted)
+        {
+            _statistics->Add(NST_STATISTICS_PACKETS_SENT, further_payloads);
+            _statistics->Add(NST_STATISTICS_BYTES_SENT, further_payloads * sizeof(ContainerHeader));
+        }
+        else
+            _statistics->Add(NST_STATISTICS_SEND_FAILURES, further_payloads);
     }
 
 private:

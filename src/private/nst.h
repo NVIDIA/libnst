@@ -82,6 +82,7 @@ private:
     bool ManifestEligibleLocked() const;
     void RefreshTelemetryDeadlineLocked(bool reset);
     void RefreshManifestDeadlineLocked(bool reset);
+    void WakeWorkerLocked();
     void TelemetryModifiedLocked();
     void ManifestModifiedLocked();
     void PrepareForOverflowCandidateLocked();
@@ -96,6 +97,12 @@ private:
     std::unique_ptr<NetworkTransport> _transport;
 
     std::vector<std::unique_ptr<DeviceP>> _devices;
+    // Devices that may hold buffered telemetry, in _devices order. Every path that buffers a value lists its
+    // device here, so dispatch-path work is proportional to what is buffered, not to what is registered.
+    std::vector<DeviceP *> _pending_devices;
+    uint64_t _next_device_sequence = 0;
+    // Reused for every payload built under _state_mutex; cleared before each use
+    flatbuffers::FlatBufferBuilder _builder;
     std::vector<std::unique_ptr<RawPayload>> _raw_payloads;
 
     std::unique_ptr<SensorManifestManager> _manifest_manager{ std::make_unique<SensorManifestManager>() };
@@ -105,6 +112,10 @@ private:
     std::thread _worker_thread;
     bool _worker_stop = false;
     std::condition_variable _worker_cv;
+    // Times the worker was asked to wake for a changed deadline; read by the unit tests
+    uint64_t _worker_wakeups = 0;
+    // The deadline the worker sleeps towards, empty while it runs; read by the unit tests
+    Deadline _worker_sleep_deadline;
     std::mutex _endpoint_config_mutex;
     mutable std::mutex _state_mutex;
     bool _manifest_auto_send = false;
@@ -122,13 +133,14 @@ private:
      */
     static std::string_view ConfigKeyToString(ConfigKey key);
 
-    bool PacketFitsTransportLocked() const;
+    bool PacketFitsTransportLocked(DeviceP *touched = nullptr);
+    void MarkPendingLocked(DeviceP *device);
     bool IsEmptyLocked() const;
     void ClearLocked();
     flatbuffers::Offset<protocol::Timeseries> BuildTimeseriesFB(const DeviceP &device, flatbuffers::FlatBufferBuilder &builder) const;
     flatbuffers::Offset<protocol::AggregateSystemReadings> BuildAggregateTimeseriesFB(flatbuffers::FlatBufferBuilder &builder) const;
-    std::vector<uint8_t> BuildTimeseriesPayload(const DeviceP &device) const;
-    void BufferPacketLocked() const;
+    void RefreshPayloadLocked(DeviceP &device);
+    void BufferPacketLocked();
 
     // Last, so its I/O thread stops while the telemetry state its callbacks may use still exists
     Actuation _actuation;

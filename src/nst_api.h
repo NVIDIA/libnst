@@ -651,10 +651,11 @@ struct Device
      * @details Replaces the previous registration of this type on this device; empty devices removes
      *          it. The actuation channel connects once ACTUATION_ENDPOINT_URL is non-empty, reconnects when
      *          the peer drops, and announces every device's knobs on every connection. Changing knobs
-     *          or removing the device while connected announces again. If the actuation I/O thread
-     *          failed, the next actuation configuration call throws that failure and the following
-     *          one reconnects. Disabling ACTUATION_ENDPOINT_URL clears every device's registrations;
-     *          register knobs again to use them after re-enabling.
+     *          or removing the device while connected announces again. With no knobs registered
+     *          nothing is announced, except an empty set that withdraws the last announced knobs. If
+     *          the actuation I/O thread failed, the next actuation configuration call throws that
+     *          failure and the following one reconnects. Disabling ACTUATION_ENDPOINT_URL clears every
+     *          device's registrations; register knobs again to use them after re-enabling.
      * @param type Knob type
      * @param devices Locators of the devices with a knob of this type; must be unique
      * @param callback Called on the actuation I/O thread for each requested knob; see PowerKnobCallback

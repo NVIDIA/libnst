@@ -132,7 +132,7 @@ NetworkTransportUDP::NetworkTransportUDP(UdpEndpoint endpoint, NetworkHandlers h
     }
 
     // Only transports with I/O threads need a stop pipe; a Stop() before Start() still wakes them.
-    if(_endpoint.role == network::Role::LISTEN || _handlers.receive)
+    if(_endpoint.role == network::Role::LISTEN || _handlers.receive || _handlers.container)
     {
         std::array<int, 2> descriptors{};
         if(pipe2(descriptors.data(), O_CLOEXEC) < 0)
@@ -259,18 +259,21 @@ void NetworkTransportUDP::ReceiveOne(size_t socket_index)
 
     // Count every received UDP datagram, including zero-length and rejected containers.
 #ifdef NST_ENABLE_STATISTICS
-    if(_statistics != nullptr)
-        _statistics->Add(NST_STATISTICS_TOTAL_DATAGRAMS);
+    AddStatisticsCounter(NST_STATISTICS_TOTAL_DATAGRAMS);
 #endif
     const auto size = static_cast<size_t>(received);
     if(!IsContainer(data, size))
     {
 #ifdef NST_ENABLE_STATISTICS
-        if(_statistics != nullptr)
-            _statistics->Add(NST_STATISTICS_INVALID_DATAGRAMS);
+        AddStatisticsCounter(NST_STATISTICS_INVALID_DATAGRAMS);
 #endif
         if(_handlers.log)
             _handlers.log("UDP " + socket.description + " dropped a datagram that is not a NST container");
+        return;
+    }
+    if(_handlers.container)
+    {
+        _handlers.container(peer, data + sizeof(ContainerHeader), size - sizeof(ContainerHeader));
         return;
     }
     if(!_handlers.receive)

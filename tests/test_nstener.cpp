@@ -432,6 +432,107 @@ TEST_CASE("Nstener - counts nested timeseries and every window after full verifi
 }
 
 
+TEST_CASE("Nstener - rejects timeseries with a union type but no body", "[nstener][timeseries]")
+{
+    using namespace nst::protocol;
+    const bool summary = GENERATE(false, true);
+    const auto [windows, instances, snapshotValue] = GENERATE(Catch::Generators::table<WindowReadings, InstanceReadings, SnapshotValue>({
+        { WindowReadings_WindowReadingsArrayInt64,  InstanceReadings_NONE,                         SnapshotValue_NONE               },
+        { WindowReadings_WindowReadingsArrayUint64, InstanceReadings_NONE,                         SnapshotValue_NONE               },
+        { WindowReadings_NONE,                      InstanceReadings_InstanceReadingsArrayFloat64, SnapshotValue_NONE               },
+        { WindowReadings_NONE,                      InstanceReadings_NONE,                         SnapshotValue_SnapshotValueInt64 },
+    }));
+    flatbuffers::FlatBufferBuilder builder;
+    const std::vector readings = { window_reading(builder, false, CreateWindowReadingInt64, CreateWindowReadingsArrayInt64, WindowReadings_WindowReadingsArrayInt64),
+        CreateReading(builder, 2, windows, 0, instances) };
+    const std::vector snapshotReadings = { CreateSnapshotReading(builder, 1, SnapshotValue_SnapshotValueInt64, CreateSnapshotValueInt64(builder, -2).Union()),
+        CreateSnapshotReading(builder, 2, snapshotValue) };
+    const auto snapshot = CreateSnapshot(builder, 200, builder.CreateVector(snapshotReadings));
+    builder.Finish(CreateTimeseries(builder, nullptr, builder.CreateVector(readings), builder.CreateVector(std::vector{ snapshot })));
+    flatbuffers::Verifier verifier(builder.GetBufferPointer(), builder.GetSize());
+    REQUIRE(verifier.VerifyBuffer<Timeseries>(nullptr));
+    nst::Statistics counts;
+    nst::output_options options;
+    options.summary = summary;
+    CaptureOutput capture;
+    nst::handle_payload(nst::IANA_OCP_ID, nst::PAYLOAD_TYPE_TIMESERIES_V1, builder.GetBufferPointer(), builder.GetSize(), counts, options, 0);
+    CHECK(counts.Get(NST_STATISTICS_INVALID_PAYLOADS) == 1);
+    CHECK(counts.Get(NST_STATISTICS_TIMESERIES_PAYLOADS) == 0);
+    CHECK(counts.Get(NST_STATISTICS_WINDOW_READING) == 0);
+    CHECK(counts.Get(NST_STATISTICS_INSTANCE_READING) == 0);
+    CHECK(counts.Get(NST_STATISTICS_SNAPSHOT) == 0);
+    if(!summary)
+    {
+        CHECK_THAT(capture.output.str(), Catch::Matchers::ContainsSubstring("FlatBuffer verify failed (Timeseries)"));
+        CHECK_THAT(capture.output.str(), !Catch::Matchers::ContainsSubstring("Reading ["));
+    }
+}
+
+
+TEST_CASE("Nstener - rejects manifests with a unit type but no body", "[nstener][manifest]")
+{
+    using namespace nst::protocol;
+    const bool summary = GENERATE(false, true);
+    const auto unit = GENERATE(Unit_PLDMUnit, Unit_GPUMgmtUnit);
+    flatbuffers::FlatBufferBuilder builder;
+    const std::vector sensors = { CreateSensor(builder, 1, nullptr, 0, Unit_PLDMUnit, CreatePLDMUnit(builder, PLDMSensorUnits_DegreesC).Union()), CreateSensor(builder, 2, nullptr, 0, unit) };
+    builder.Finish(CreateSensorManifest(builder, builder.CreateVector(sensors)));
+    flatbuffers::Verifier verifier(builder.GetBufferPointer(), builder.GetSize());
+    REQUIRE(verifier.VerifyBuffer<SensorManifest>(nullptr));
+    nst::Statistics counts;
+    nst::output_options options;
+    options.summary = summary;
+    CaptureOutput capture;
+    nst::handle_payload(nst::IANA_OCP_ID, nst::PAYLOAD_TYPE_SENSOR_MANIFEST_V1, builder.GetBufferPointer(), builder.GetSize(), counts, options, 0);
+    CHECK(counts.Get(NST_STATISTICS_INVALID_PAYLOADS) == 1);
+    CHECK(counts.Get(NST_STATISTICS_SENSOR_PAYLOADS) == 0);
+    if(summary)
+        CHECK(capture.output.str().empty());
+    else
+        CHECK_THAT(capture.output.str(), Catch::Matchers::ContainsSubstring("FlatBuffer verify failed (SensorManifest)"));
+}
+
+
+TEST_CASE("Nstener - rejects aggregates with a nested union type but no body", "[nstener][aggregate]")
+{
+    using namespace nst::protocol;
+    const bool summary = GENERATE(false, true);
+    const bool missingLeafWindow = GENERATE(false, true);
+    flatbuffers::FlatBufferBuilder builder;
+    const auto valid = CreateAggregateReading(builder, AggregateReadingValue_Timeseries, TimeseriesFB(builder).Union());
+    auto malformed = CreateAggregateReading(builder, AggregateReadingValue_Timeseries);
+    if(missingLeafWindow)
+    {
+        const auto reading = CreateReading(builder, 1, WindowReadings_WindowReadingsArrayUint64);
+        const auto leaf = CreateTimeseries(builder, nullptr, builder.CreateVector(std::vector{ reading }));
+        malformed = CreateAggregateReading(builder, AggregateReadingValue_Timeseries, leaf.Union());
+    }
+    const auto nested = CreateAggregateSystemReadings(builder, 0, builder.CreateVector(std::vector{ valid, malformed }));
+    const auto nestedEntry = CreateAggregateReading(builder, AggregateReadingValue_AggregateSystemReadings, nested.Union());
+    builder.Finish(CreateAggregateSystemReadings(builder, 0, builder.CreateVector(std::vector{ valid, nestedEntry })));
+    flatbuffers::Verifier verifier(builder.GetBufferPointer(), builder.GetSize());
+    REQUIRE(verifier.VerifyBuffer<AggregateSystemReadings>(nullptr));
+    nst::Statistics counts;
+    nst::output_options options;
+    options.summary = summary;
+    CaptureOutput capture;
+    nst::handle_payload(nst::IANA_NVIDIA_ID, nst::PAYLOAD_TYPE_AGGREGATE_TIMESERIES_V1, builder.GetBufferPointer(), builder.GetSize(), counts, options, 0);
+    CHECK(counts.Get(NST_STATISTICS_INVALID_PAYLOADS) == 1);
+    CHECK(counts.Get(NST_STATISTICS_AGGREGATE_PAYLOADS) == 0);
+    CHECK(counts.Get(NST_STATISTICS_TIMESERIES_PAYLOADS) == 0);
+    if(!summary)
+        CHECK_THAT(capture.output.str(), Catch::Matchers::ContainsSubstring("FlatBuffer verify failed (AggregateSystemReadings)"));
+}
+
+
+TEST_CASE("Nstener - prints a missing window array as none", "[nstener][printing]")
+{
+    CaptureOutput capture;
+    nst::print_window_array<nst::protocol::WindowReadingsArrayInt64>(nullptr, "int64");
+    CHECK(capture.output.str() == "    window: (none)\n");
+}
+
+
 TEST_CASE("Nstener - prints every supported numeric reading category", "[nstener][printing]")
 {
     using namespace nst::protocol;
@@ -442,6 +543,8 @@ TEST_CASE("Nstener - prints every supported numeric reading category", "[nstener
         instance_reading<uint16_t>(builder, empty, CreateInstanceReadingsUint16, CreateInstanceReadingsArrayUint16, InstanceReadings_InstanceReadingsArrayUint16),
         instance_reading<int32_t>(builder, empty, CreateInstanceReadingsInt32, CreateInstanceReadingsArrayInt32, InstanceReadings_InstanceReadingsArrayInt32),
         instance_reading<uint32_t>(builder, empty, CreateInstanceReadingsUint32, CreateInstanceReadingsArrayUint32, InstanceReadings_InstanceReadingsArrayUint32),
+        instance_reading<int64_t>(builder, empty, CreateInstanceReadingsInt64, CreateInstanceReadingsArrayInt64, InstanceReadings_InstanceReadingsArrayInt64),
+        instance_reading<uint64_t>(builder, empty, CreateInstanceReadingsUint64, CreateInstanceReadingsArrayUint64, InstanceReadings_InstanceReadingsArrayUint64),
         instance_reading<float>(builder, empty, CreateInstanceReadingsFloat32, CreateInstanceReadingsArrayFloat32, InstanceReadings_InstanceReadingsArrayFloat32),
         instance_reading<double>(builder, empty, CreateInstanceReadingsFloat64, CreateInstanceReadingsArrayFloat64, InstanceReadings_InstanceReadingsArrayFloat64),
         instance_reading<uint8_t>(builder, empty, CreateInstanceReadingsByte, CreateInstanceReadingsArrayByte, InstanceReadings_InstanceReadingsArrayByte),
@@ -450,6 +553,8 @@ TEST_CASE("Nstener - prints every supported numeric reading category", "[nstener
         window_reading(builder, empty, CreateWindowReadingUint16, CreateWindowReadingsArrayUint16, WindowReadings_WindowReadingsArrayUint16),
         window_reading(builder, empty, CreateWindowReadingInt32, CreateWindowReadingsArrayInt32, WindowReadings_WindowReadingsArrayInt32),
         window_reading(builder, empty, CreateWindowReadingUint32, CreateWindowReadingsArrayUint32, WindowReadings_WindowReadingsArrayUint32),
+        window_reading(builder, empty, CreateWindowReadingInt64, CreateWindowReadingsArrayInt64, WindowReadings_WindowReadingsArrayInt64),
+        window_reading(builder, empty, CreateWindowReadingUint64, CreateWindowReadingsArrayUint64, WindowReadings_WindowReadingsArrayUint64),
         window_reading(builder, empty, CreateWindowReadingFloat32, CreateWindowReadingsArrayFloat32, WindowReadings_WindowReadingsArrayFloat32),
         window_reading(builder, empty, CreateWindowReadingFloat64, CreateWindowReadingsArrayFloat64, WindowReadings_WindowReadingsArrayFloat64),
         window_reading(builder, empty, CreateWindowReadingByte, CreateWindowReadingsArrayByte, WindowReadings_WindowReadingsArrayByte) };
@@ -459,9 +564,9 @@ TEST_CASE("Nstener - prints every supported numeric reading category", "[nstener
     CaptureOutput capture;
     nst::handle_payload(nst::IANA_OCP_ID, nst::PAYLOAD_TYPE_TIMESERIES_V1, builder.GetBufferPointer(), builder.GetSize(), counts, options, 0);
     CHECK(counts.Get(NST_STATISTICS_INVALID_PAYLOADS) == 0);
-    CHECK(counts.Get(NST_STATISTICS_WINDOW_READING) == (empty ? 0 : 7));
+    CHECK(counts.Get(NST_STATISTICS_WINDOW_READING) == (empty ? 0 : 9));
     CHECK(counts.Get(NST_STATISTICS_INSTANCE_READING) == 1);
-    for(const auto *label : { "int16", "uint16", "int32", "uint32", "float32", "float64", "byte", "bool" })
+    for(const auto *label : { "int16", "uint16", "int32", "uint32", "int64", "uint64", "float32", "float64", "byte", "bool" })
     {
         CHECK_THAT(capture.output.str(), Catch::Matchers::ContainsSubstring("InstanceReadingsArray"));
         if(!empty)
@@ -470,7 +575,7 @@ TEST_CASE("Nstener - prints every supported numeric reading category", "[nstener
     CHECK_THAT(capture.output.str(), Catch::Matchers::ContainsSubstring(empty ? "instance_value_count: 0" : "instance_value_count: 10"));
     if(!empty)
     {
-        for(const auto *label : { "int16", "uint16", "int32", "uint32", "float32", "float64", "byte" })
+        for(const auto *label : { "int16", "uint16", "int32", "uint32", "int64", "uint64", "float32", "float64", "byte" })
             CHECK_THAT(capture.output.str(), Catch::Matchers::ContainsSubstring(std::string("window (") + label + "): 1 entries"));
         CHECK_THAT(capture.output.str(), Catch::Matchers::ContainsSubstring("start_ms=100 end_ms=200 nsamples=2 min=1 max=2 avg=1.5"));
     }
@@ -486,6 +591,8 @@ TEST_CASE("Nstener - prints all snapshot scalar types", "[nstener][printing]")
         CreateSnapshotReading(builder, 3, SnapshotValue_SnapshotValueUint16, CreateSnapshotValueUint16(builder, 2).Union()),
         CreateSnapshotReading(builder, 4, SnapshotValue_SnapshotValueInt32, CreateSnapshotValueInt32(builder, -2).Union()),
         CreateSnapshotReading(builder, 5, SnapshotValue_SnapshotValueUint32, CreateSnapshotValueUint32(builder, 2).Union()),
+        CreateSnapshotReading(builder, 10, SnapshotValue_SnapshotValueInt64, CreateSnapshotValueInt64(builder, -2).Union()),
+        CreateSnapshotReading(builder, 11, SnapshotValue_SnapshotValueUint64, CreateSnapshotValueUint64(builder, 2).Union()),
         CreateSnapshotReading(builder, 6, SnapshotValue_SnapshotValueFloat32, CreateSnapshotValueFloat32(builder, 2.5).Union()),
         CreateSnapshotReading(builder, 7, SnapshotValue_SnapshotValueFloat64, CreateSnapshotValueFloat64(builder, 2.5).Union()),
         CreateSnapshotReading(builder, 8, SnapshotValue_SnapshotValueByte, CreateSnapshotValueByte(builder, 2).Union()),
@@ -497,8 +604,8 @@ TEST_CASE("Nstener - prints all snapshot scalar types", "[nstener][printing]")
     nst::output_options options;
     CaptureOutput capture;
     nst::handle_payload(nst::IANA_OCP_ID, nst::PAYLOAD_TYPE_TIMESERIES_V1, builder.GetBufferPointer(), builder.GetSize(), counts, options, 0);
-    CHECK_THAT(capture.output.str(), Catch::Matchers::ContainsSubstring("Snapshots: 2 snapshot(s), 9 reading(s) total"));
-    for(const auto *value : { "(none)", "int16:-2", "uint16:2", "int32:-2", "uint32:2", "float32:2.5", "float64:2.5", "byte:2", "bool:true" })
+    CHECK_THAT(capture.output.str(), Catch::Matchers::ContainsSubstring("Snapshots: 2 snapshot(s), 11 reading(s) total"));
+    for(const auto *value : { "(none)", "int16:-2", "uint16:2", "int32:-2", "uint32:2", "int64:-2", "uint64:2", "float32:2.5", "float64:2.5", "byte:2", "bool:true" })
         CHECK_THAT(capture.output.str(), Catch::Matchers::ContainsSubstring(std::string("value=") + value));
     CHECK(counts.Get(NST_STATISTICS_SNAPSHOT) == 1);
     CHECK(counts.Get(NST_STATISTICS_INVALID_PAYLOADS) == 0);

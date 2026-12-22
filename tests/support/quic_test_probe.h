@@ -44,6 +44,13 @@ public:
             transport._api->ConnectionShutdown(connection, QUIC_CONNECTION_SHUTDOWN_FLAG_NONE, 0);
     }
 
+    // Times the transport woke its waiting threads: the connect thread, Join() and ReplaceTls()
+    static uint64_t WaiterWakeups(const nst::NetworkTransportQUIC &transport)
+    {
+        return transport._wakeups.load();
+    }
+
+
     static std::optional<std::chrono::steady_clock::time_point> TelemetryDeadline(nst::Nst *nst)
     {
         auto *p = static_cast<nst::NstP *>(nst);

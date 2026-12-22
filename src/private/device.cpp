@@ -103,6 +103,9 @@ Reading *DeviceP::AcquireReading(int32_t sensor_id, Nst::Precision precision, ui
     if(it != _readings.end())
         return it->get();
 
+    // An out-of-range precision leaves no reading to number
+    if(reading)
+        reading->_sequence = _next_reading_sequence++;
     _readings.push_back(std::move(reading));
     return _readings.back().get();
 }
@@ -114,7 +117,9 @@ void DeviceP::ReleaseReading(Reading *reading)
     auto it = std::find_if(_readings.begin(), _readings.end(), [reading](const std::unique_ptr<ReadingP> &existing) { return existing.get() == reading; });
     if(it == _readings.end())
         throw_error("reading not found");
+    _pending_readings.erase(std::remove(_pending_readings.begin(), _pending_readings.end(), it->get()), _pending_readings.end());
     _readings.erase(it);
+    _payload_valid = false;
     _nst->RefreshTelemetryDeadlineLocked(false);
 }
 
@@ -134,6 +139,7 @@ void DeviceP::ReleaseSnapshot(Snapshot *snapshot)
     if(it == _snapshots.end())
         throw_error("snapshot not found");
     _snapshots.erase(it);
+    _payload_valid = false;
     _nst->RefreshTelemetryDeadlineLocked(false);
 }
 
@@ -151,20 +157,37 @@ void DeviceP::SetPowerKnobs(KnobType type, std::vector<DeviceLocator> devices, P
 }
 
 
+void DeviceP::MarkPendingLocked(ReadingP *reading)
+{
+    if(reading->_pending)
+        return;
+    const auto position = std::lower_bound(_pending_readings.begin(), _pending_readings.end(), reading, [](const ReadingP *a, const ReadingP *b) { return a->_sequence < b->_sequence; });
+    _pending_readings.insert(position, reading);
+    // Set last: a failed insert must not leave the reading marked but unlisted
+    reading->_pending = true;
+}
+
+
 bool DeviceP::IsEmpty() const
 {
     if(std::any_of(_snapshots.begin(), _snapshots.end(), [](const std::unique_ptr<SnapshotP> &snapshot) { return !snapshot->IsEmpty(); }))
         return false;
-    return std::all_of(_readings.begin(), _readings.end(), [](const std::unique_ptr<ReadingP> &reading) { return reading->IsEmpty(); });
+    return std::all_of(_pending_readings.begin(), _pending_readings.end(), [](const ReadingP *reading) { return reading->IsEmpty(); });
 }
 
 
 void DeviceP::Clear()
 {
-    for(const auto &reading : _readings)
+    for(auto *reading : _pending_readings)
+    {
         reading->Clear();
+        reading->_pending = false;
+    }
+    _pending_readings.clear();
     for(const auto &snapshot : _snapshots)
         snapshot->Clear();
+    _payload.clear();
+    _payload_valid = true;
 }
 
 }

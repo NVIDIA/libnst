@@ -30,12 +30,12 @@ start_host() {
 DIRECT_KNOBS=(--cpu "${CPU_UUID}:0=150" --gpu "${GPU_UUID}:1=275" --gpu "${GPU_UUID}:0=-5" --gpu "${GPU_UUID}:9=10" --request-id 7)
 
 expect_direct_results() {
-  expect_lines actuate "CPUPower knob ${FIRST_URN} ${CPU_UUID}:0" "GPUPower knob ${FIRST_URN} ${GPU_UUID}:1" \
+  expect_lines actuate "CPUPower knob ${FIRST_URN} ${CPU_UUID}:0" "GPUBasePower knob ${FIRST_URN} ${GPU_UUID}:1" \
     "response to request 7: " \
     "CPUPower knob ${FIRST_URN} ${CPU_UUID}:0: Ok" \
-    "GPUPower knob ${FIRST_URN} ${GPU_UUID}:1: Ok" \
-    "GPUPower knob ${FIRST_URN} ${GPU_UUID}:0: InvalidValue" \
-    "GPUPower knob ${FIRST_URN} ${GPU_UUID}:9: InvalidKnob"
+    "GPUBasePower knob ${FIRST_URN} ${GPU_UUID}:1: Ok" \
+    "GPUBasePower knob ${FIRST_URN} ${GPU_UUID}:0: InvalidValue" \
+    "GPUBasePower knob ${FIRST_URN} ${GPU_UUID}:9: InvalidKnob"
   expect_lines host "kind=CPU locator=${CPU_UUID}:0 watts=150.0 status=OK" \
     "kind=GPU locator=${GPU_UUID}:1 watts=275.0 status=OK" \
     "kind=GPU locator=${GPU_UUID}:0 watts=-5.0 status=INVALID_VALUE"
@@ -96,7 +96,7 @@ stop_bg "${gatewayPid}"
 # The split request is answered once, in request order, with each host's result.
 expect_lines actuate "response to request 9: Ok" \
   "CPUPower knob ${FIRST_URN} ${CPU_UUID}:0: Ok" \
-  "GPUPower knob ${SECOND_URN} 00000000000000000000000000000000:1: Ok"
+  "GPUBasePower knob ${SECOND_URN} 00000000000000000000000000000000:1: Ok"
 [[ $(count_lines actuate "response to request 9") -eq 1 ]] || die "expected exactly one response"
 expect_lines host "kind=CPU locator=${CPU_UUID}:0 watts=100.0 status=OK"
 expect_lines second_host "kind=GPU locator=${GPU_UUID}:1 watts=200.0 status=OK"

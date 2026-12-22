@@ -432,15 +432,15 @@ TEST_CASE("Actuation router - completes locators and routes requests to the anno
 
     // A zero uuid selects by index within the knob type; a uuid with no index set selects by uuid
     input.Forward(RequestBody(1, {
-                                     { wire::KnobType_GPUPower, DEVICE_A, NO_UUID_INDEX_0 },
-                                     { wire::KnobType_CPUPower, DEVICE_A, NO_UUID_INDEX_0 }
+                                     { wire::KnobType_GPUBasePower, DEVICE_A, NO_UUID_INDEX_0 },
+                                     { wire::KnobType_CPUPower,     DEVICE_A, NO_UUID_INDEX_0 }
     }));
     CHECK(ResponseOf(input.Up().Wait(2))
           == Response{
               1, wire::StatusCode_Ok, { wire::StatusCode_Ok, wire::StatusCode_Ok }
     });
     input.Forward(RequestBody(2, {
-                                     { wire::KnobType_GPUPower, DEVICE_B, DeviceLocator{ GPU_2.uuid, NO_INDEX } }
+                                     { wire::KnobType_GPUBasePower, DEVICE_B, DeviceLocator{ GPU_2.uuid, NO_INDEX } }
     }));
     CHECK(ResponseOf(input.Up().Wait(3)) == Response{ 2, wire::StatusCode_Ok, { wire::StatusCode_Ok } });
     CHECK(recorder.Calls()
@@ -452,14 +452,14 @@ TEST_CASE("Actuation router - completes locators and routes requests to the anno
 
     // A supplied index is never replaced: a uuid with an index it does not have reaches the host unchanged
     input.Forward(RequestBody(3, {
-                                     { wire::KnobType_GPUPower, DEVICE_B, DeviceLocator{ GPU_2.uuid, 7 } }
+                                     { wire::KnobType_GPUBasePower, DEVICE_B, DeviceLocator{ GPU_2.uuid, 7 } }
     }));
     CHECK(ResponseOf(input.Up().Wait(4)) == Response{ 3, wire::StatusCode_Failed, { wire::StatusCode_InvalidKnob } });
 
     // Knobs on two hosts are split between them and answered together
     input.Forward(RequestBody(4, {
-                                     { wire::KnobType_CPUPower, DEVICE_A, CPU_0 },
-                                     { wire::KnobType_GPUPower, DEVICE_B, GPU_1 }
+                                     { wire::KnobType_CPUPower,     DEVICE_A, CPU_0 },
+                                     { wire::KnobType_GPUBasePower, DEVICE_B, GPU_1 }
     }));
     CHECK(ResponseOf(input.Up().Wait(5))
           == Response{
@@ -598,7 +598,7 @@ TEST_CASE("Actuation router - preserves shared UUID indices and refuses ambiguou
     REQUIRE(input.Up().Wait(0).payload_type_id == nst::PAYLOAD_TYPE_ACTUATION_ANNOUNCEMENT_V1);
 
     input.Forward(RequestBody(1, {
-                                     { wire::KnobType_GPUPower, DEVICE_A, shared_1 }
+                                     { wire::KnobType_GPUBasePower, DEVICE_A, shared_1 }
     }));
     CHECK(std::get<1>(ResponseOf(input.Up().Wait(1))) == wire::StatusCode_Ok);
     CHECK(recorder.Calls()
@@ -607,7 +607,7 @@ TEST_CASE("Actuation router - preserves shared UUID indices and refuses ambiguou
     });
 
     input.Forward(RequestBody(2, {
-                                     { wire::KnobType_GPUPower, DEVICE_A, DeviceLocator{ GPU_0.uuid, 7 } }
+                                     { wire::KnobType_GPUBasePower, DEVICE_A, DeviceLocator{ GPU_0.uuid, 7 } }
     }));
     CHECK(ResponseOf(input.Up().Wait(2)) == Response{ 2, wire::StatusCode_Failed, { wire::StatusCode_InvalidKnob } });
     CHECK(recorder.Calls().size() == 1);
@@ -704,14 +704,14 @@ TEST_CASE("Actuation router - replay filters devices taken over by another host"
     const wire::DeviceLocator superseded = WireDevice(DEVICE_A, GPU_0);
     const auto descriptor = wire::CreateKnobDescriptor(builder, wire::KnobType_CPUPower, &retained);
     std::vector<flatbuffers::Offset<wire::KnobDescriptor>> descriptors(10000, descriptor);
-    descriptors.push_back(wire::CreateKnobDescriptor(builder, wire::KnobType_GPUPower, &superseded));
+    descriptors.push_back(wire::CreateKnobDescriptor(builder, wire::KnobType_GPUBasePower, &superseded));
     builder.Finish(wire::CreateActuationAnnouncementDirect(builder, &descriptors));
     const Bytes old(builder.GetBufferPointer(), builder.GetBufferPointer() + builder.GetSize());
     const Bytes current = AnnouncementBody({
-        { wire::KnobType_GPUPower, DEVICE_A, GPU_1 }
+        { wire::KnobType_GPUBasePower, DEVICE_A, GPU_1 }
     });
     const Bytes taken = AnnouncementBody({
-        { wire::KnobType_GPUPower, DEVICE_A, GPU_0 }
+        { wire::KnobType_GPUBasePower, DEVICE_A, GPU_0 }
     });
     router.Announce({ 0, 1 }, transport, nst::NetworkPeer(), old.data(), static_cast<uint16_t>(old.size()));
     router.Announce({ 0, 3 }, transport, nst::NetworkPeer(), taken.data(), static_cast<uint16_t>(taken.size()));
@@ -754,10 +754,10 @@ TEST_CASE("Actuation router - splits requests across hosts and merges responses 
     // Each host answers its own knobs; the gateway answers the unannounced device
     input.Forward(RequestBody(1, {
                                      { wire::KnobType_CPUPower, DEVICE_A, CPU_0 },
-                                     { wire::KnobType_GPUPower, DEVICE_B, MakeLocator(0xEE, 7) },
-                                     { wire::KnobType_GPUPower, DEVICE_A, NO_UUID_INDEX_0 },
+                                     { wire::KnobType_GPUBasePower, DEVICE_B, MakeLocator(0xEE, 7) },
+                                     { wire::KnobType_GPUBasePower, DEVICE_A, NO_UUID_INDEX_0 },
                                      { wire::KnobType_CPUPower, DEVICE_C, CPU_0 },
-                                     { wire::KnobType_GPUPower, DEVICE_B, GPU_1 }
+                                     { wire::KnobType_GPUBasePower, DEVICE_B, GPU_1 }
     }));
     CHECK(ResponseOf(input.Up().Wait(2))
           == Response{
@@ -786,16 +786,16 @@ TEST_CASE("Actuation router - settles split requests as their hosts answer or le
     REQUIRE(input.Up().Wait(0).payload_type_id == nst::PAYLOAD_TYPE_ACTUATION_ANNOUNCEMENT_V1);
     auto host_b = std::make_unique<RawHost>(reservation.port);
     host_b->Send(nst::PAYLOAD_TYPE_ACTUATION_ANNOUNCEMENT_V1, AnnouncementBody({
-                                                                  { wire::KnobType_GPUPower, DEVICE_B, GPU_1 },
-                                                                  { wire::KnobType_GPUWPS,   DEVICE_B, GPU_1 }
+                                                                  { wire::KnobType_GPUBasePower, DEVICE_B, GPU_1 },
+                                                                  { wire::KnobType_GPUWPS,       DEVICE_B, GPU_1 }
     }));
     REQUIRE(input.Up().Wait(1).payload_type_id == nst::PAYLOAD_TYPE_ACTUATION_ANNOUNCEMENT_V1);
     const ActuationRouter::HostKey key_a{ 0, 1 }; // Connections are numbered in accept order
     const ActuationRouter::HostKey key_b{ 0, 2 };
     const Bytes split = RequestBody(1,
         {
-            { wire::KnobType_CPUPower, DEVICE_A, CPU_0 },
-            { wire::KnobType_GPUPower, DEVICE_B, GPU_1 }
+            { wire::KnobType_CPUPower,     DEVICE_A, CPU_0 },
+            { wire::KnobType_GPUBasePower, DEVICE_B, GPU_1 }
     },
         "manifest-7");
     const auto ok = static_cast<uint8_t>(wire::StatusCode_Ok);
@@ -958,7 +958,7 @@ TEST_CASE("Actuation router - routes, splits, and merges queries with their valu
     // Wholly for one host: the locator is completed by index and the host's response relayed
     input.Forward(QueryBody(1,
                       {
-                          { wire::KnobType_GPUPower, DEVICE_A, NO_UUID_INDEX_0 }
+                          { wire::KnobType_GPUBasePower, DEVICE_A, NO_UUID_INDEX_0 }
     }),
         nst::PAYLOAD_TYPE_QUERY_REQUEST_V1);
     CHECK(QueryResultOf(input.Up().Wait(2)) == QueryResult{ 1, wire::StatusCode_Ok, { Read(wire::StatusCode_Ok, wire::UKnob_GPUBasePowerWatts, GPU_0, 450.0F) } });
@@ -966,10 +966,10 @@ TEST_CASE("Actuation router - routes, splits, and merges queries with their valu
     // Split across both hosts, with a device no host announced answered by the gateway
     input.Forward(QueryBody(2,
                       {
-                          { wire::KnobType_GPUPower, DEVICE_B, GPU_1 },
-                          { wire::KnobType_CPUPower, DEVICE_C, CPU_0 },
-                          { wire::KnobType_CPUPower, DEVICE_A, CPU_0 },
-                          { wire::KnobType_GPUPower, DEVICE_A, GPU_0 }
+                          { wire::KnobType_GPUBasePower, DEVICE_B, GPU_1 },
+                          { wire::KnobType_CPUPower,     DEVICE_C, CPU_0 },
+                          { wire::KnobType_CPUPower,     DEVICE_A, CPU_0 },
+                          { wire::KnobType_GPUBasePower, DEVICE_A, GPU_0 }
     }),
         nst::PAYLOAD_TYPE_QUERY_REQUEST_V1);
     CHECK(QueryResultOf(input.Up().Wait(3))
@@ -1008,13 +1008,13 @@ TEST_CASE("Actuation router - settles split queries as their hosts answer or lea
     REQUIRE(input.Up().Wait(0).payload_type_id == nst::PAYLOAD_TYPE_ACTUATION_ANNOUNCEMENT_V1);
     auto host_b = std::make_unique<RawHost>(reservation.port);
     host_b->Send(nst::PAYLOAD_TYPE_ACTUATION_ANNOUNCEMENT_V1, AnnouncementBody({
-                                                                  { wire::KnobType_GPUPower, DEVICE_B, GPU_1 }
+                                                                  { wire::KnobType_GPUBasePower, DEVICE_B, GPU_1 }
     }));
     REQUIRE(input.Up().Wait(1).payload_type_id == nst::PAYLOAD_TYPE_ACTUATION_ANNOUNCEMENT_V1);
     const ActuationRouter::HostKey key_a{ 0, 1 };
     const ActuationRouter::HostKey key_b{ 0, 2 };
     const Knob cpu{ wire::KnobType_CPUPower, DEVICE_A, CPU_0 };
-    const Knob gpu{ wire::KnobType_GPUPower, DEVICE_B, GPU_1 };
+    const Knob gpu{ wire::KnobType_GPUBasePower, DEVICE_B, GPU_1 };
     const Bytes split = QueryBody(1, { cpu, gpu }, "manifest-7");
     const auto ok = static_cast<uint8_t>(wire::StatusCode_Ok);
     const float none = std::numeric_limits<float>::quiet_NaN();
