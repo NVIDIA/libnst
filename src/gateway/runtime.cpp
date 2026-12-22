@@ -22,6 +22,8 @@ namespace
 
 constexpr size_t MAXIMUM_PAYLOAD_SIZE = std::numeric_limits<uint16_t>::max();
 constexpr size_t FRAMING_SIZE = sizeof(ContainerHeader) + sizeof(PayloadHeader);
+// The most payload records one received container can hold: each has its header and at least one byte
+constexpr size_t MAXIMUM_CONTAINER_RECORDS = (std::numeric_limits<uint16_t>::max() - sizeof(ContainerHeader)) / (sizeof(PayloadHeader) + 1);
 
 class ManifestDispatchError : public std::runtime_error
 {
@@ -38,7 +40,8 @@ struct Runtime::Input
     size_t index = 0;
     std::string description;
     std::vector<std::unique_ptr<Aggregator>> aggregators;
-    std::vector<std::vector<uint64_t>> payloads; ///< per bound socket: the received payload, aligned for FlatBuffers
+    std::vector<std::vector<uint64_t>> payloads;       ///< per bound socket: the received payload, aligned for FlatBuffers
+    std::vector<std::vector<Output::Payload>> batches; ///< per bound socket: payloads of the datagram at hand that are only forwarded
     std::unique_ptr<NetworkTransport> transport;
 };
 
@@ -159,6 +162,8 @@ void Runtime::CreateInputs()
         {
             input->aggregators.push_back(_config.system_uuid ? std::make_unique<Aggregator>(*_config.system_uuid) : nullptr);
             input->payloads.emplace_back((MAXIMUM_PAYLOAD_SIZE + sizeof(uint64_t) - 1) / sizeof(uint64_t));
+            // Reserved here so that forwarding a received container never allocates
+            input->batches.emplace_back().reserve(MAXIMUM_CONTAINER_RECORDS);
         }
         _inputs.push_back(std::move(input));
     }
@@ -170,6 +175,7 @@ NetworkHandlers Runtime::InputHandlers(Input &input)
     NetworkHandlers handlers;
     handlers.receive = [this, &input](const NetworkPeer &peer, uint32_t iana_id, uint32_t payload_type_id, const uint8_t *data, uint16_t size)
     { ReceivePayload(input, peer, iana_id, payload_type_id, data, size); };
+    handlers.container = [this, &input](const NetworkPeer &peer, const uint8_t *records, size_t size) { ReceiveContainer(input, peer, records, size); };
     handlers.connection = [this, &input](const NetworkPeer &peer, bool connected)
     {
         if(!connected)
@@ -183,6 +189,56 @@ NetworkHandlers Runtime::InputHandlers(Input &input)
     if(_config.log)
         handlers.log = [this](const std::string &message) { Debug(message); };
     return handlers;
+}
+
+
+// A datagram's payloads that are only forwarded go to the output together, which keeps their order and may
+// send them in one dispatch. A manifest, or any payload when the gateway aggregates, takes the path of a single
+// payload, after the ones before it.
+void Runtime::ReceiveContainer(Input &input, const NetworkPeer &peer, const uint8_t *records, size_t size)
+{
+    const bool aggregates = input.aggregators[peer.socket_index] != nullptr;
+    std::vector<Output::Payload> &batch = input.batches[peer.socket_index];
+    batch.clear();
+    for(size_t cursor = 0; cursor < size;)
+    {
+        PayloadHeader header{};
+        std::memcpy(&header, records + cursor, sizeof(header));
+        cursor += sizeof(header);
+        const uint8_t *data = records + cursor;
+        cursor += header.payload_size;
+        if(!aggregates && !(header.iana_id == IANA_OCP_ID && header.payload_type_id == PAYLOAD_TYPE_SENSOR_MANIFEST_V1))
+        {
+            batch.push_back(Output::Payload{ header.iana_id, header.payload_type_id, data, header.payload_size });
+            continue;
+        }
+        ForwardBatch(input, peer.socket_index);
+        ReceivePayload(input, peer, header.iana_id, header.payload_type_id, data, header.payload_size);
+    }
+    ForwardBatch(input, peer.socket_index);
+}
+
+
+void Runtime::ForwardBatch(Input &input, size_t socket_index)
+{
+    std::vector<Output::Payload> &batch = input.batches[socket_index];
+    if(batch.empty())
+        return;
+#ifdef NST_ENABLE_STATISTICS
+    uint64_t bytes = 0;
+    for(const Output::Payload &payload : batch)
+        bytes += FRAMING_SIZE + payload.size;
+    AddStatisticsCounter(NST_STATISTICS_PACKETS_RECEIVED, batch.size());
+    AddStatisticsCounter(NST_STATISTICS_BYTES_RECEIVED, bytes);
+#endif
+    const size_t sent = _output->SendBatch(batch.data(), batch.size(), input.description);
+    batch.clear();
+#ifdef NST_ENABLE_STATISTICS
+    if(sent != 0)
+        AddStatisticsCounter(NST_STATISTICS_PACKETS_FORWARDED, sent);
+#else
+    static_cast<void>(sent);
+#endif
 }
 
 
@@ -306,6 +362,7 @@ const char *Runtime::SendCachedManifest()
     const auto snapshot = _manifestCache.TakeSnapshot();
     size_t begin = 0;
     size_t fallback_limit = std::numeric_limits<size_t>::max();
+    size_t previous_count = 1;
     while(begin < snapshot.sensors.size())
     {
         if(_stopRequested.load())
@@ -314,42 +371,44 @@ const char *Runtime::SendCachedManifest()
         if(maximum_size == 0)
             return "gateway output is unavailable for cached manifest dispatch";
 
-        size_t best_end = begin;
+        // The largest batch from begin that fits: fits sensors do, exceeds sensors do not
+        const size_t remaining = snapshot.sensors.size() - begin;
+        size_t fits = 0;
+        size_t exceeds = remaining + 1;
         std::optional<std::vector<uint8_t>> best_payload;
-        size_t failed_end = snapshot.sensors.size() + 1;
-        size_t count = 1;
-        while(best_end < snapshot.sensors.size())
+        const auto probe = [&snapshot, &fits, &exceeds, &best_payload, begin, maximum_size](size_t count)
         {
-            const size_t end = begin + std::min(count, snapshot.sensors.size() - begin);
-            auto payload = ManifestCache::BuildPayload(snapshot, begin, end, maximum_size);
-            if(payload)
+            if(auto payload = ManifestCache::BuildPayload(snapshot, begin, begin + count, maximum_size); payload)
             {
-                best_end = end;
+                fits = count;
                 best_payload = std::move(payload);
-                count = std::min(count * 2, snapshot.sensors.size() - begin);
             }
             else
-            {
-                failed_end = end;
-                break;
-            }
-        }
-        size_t low = best_end + 1;
-        size_t high = failed_end - 1;
-        while(low <= high)
+                exceeds = count;
+            return fits == count;
+        };
+        // A batch holds about as many sensors as the one before it, so the search starts there and
+        // widens in doubling steps to whichever side the limit is on
+        size_t step = 1;
+        if(probe(std::min(previous_count, remaining)))
         {
-            const size_t middle = low + (high - low) / 2;
-            auto payload = ManifestCache::BuildPayload(snapshot, begin, middle, maximum_size);
-            if(payload)
+            while(fits < remaining && exceeds > remaining)
             {
-                best_end = middle;
-                best_payload = std::move(payload);
-                low = middle + 1;
+                probe(std::min(fits + step, remaining));
+                step *= 2;
             }
-            else
-                high = middle - 1;
         }
-        if(best_end == begin)
+        else
+        {
+            while(fits == 0 && exceeds > 1)
+            {
+                probe(exceeds > step ? exceeds - step : 1);
+                step *= 2;
+            }
+        }
+        while(exceeds - fits > 1)
+            probe(fits + (exceeds - fits) / 2);
+        if(fits == 0)
             return "single cached sensor manifest exceeds output payload size";
         const auto result = _output->Send(IANA_OCP_ID, PAYLOAD_TYPE_SENSOR_MANIFEST_V1, best_payload->data(), static_cast<uint16_t>(best_payload->size()), "cached manifest");
         if(result == Output::SendResult::TOO_LARGE)
@@ -359,7 +418,8 @@ const char *Runtime::SendCachedManifest()
         }
         if(result != Output::SendResult::SENT)
             return "failed to send cached manifest batch";
-        begin = best_end;
+        begin += fits;
+        previous_count = fits;
     }
     return nullptr;
 }

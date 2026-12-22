@@ -573,6 +573,24 @@ public:
         return sent;
     }
 
+    // Hands the payloads of a well-formed container to the output together, the way the gateway runtime
+    // forwards those of one datagram; returns how many the output sent
+    size_t SendBatch(const std::vector<uint8_t> &packet)
+    {
+        std::vector<nst::gateway::Output::Payload> payloads;
+        for(size_t cursor = sizeof(nst::ContainerHeader); cursor < packet.size();)
+        {
+            nst::PayloadHeader header{};
+            REQUIRE(packet.size() - cursor >= sizeof(header));
+            std::memcpy(&header, packet.data() + cursor, sizeof(header));
+            cursor += sizeof(header);
+            REQUIRE(packet.size() - cursor >= header.payload_size);
+            payloads.push_back(nst::gateway::Output::Payload{ header.iana_id, header.payload_type_id, packet.data() + cursor, header.payload_size });
+            cursor += header.payload_size;
+        }
+        return _output->SendBatch(payloads.data(), payloads.size(), "test input");
+    }
+
 #ifdef NST_ENABLE_STATISTICS
     uint64_t Counter(StatisticsCounter counter) const
     {
@@ -1261,6 +1279,61 @@ TEST_CASE("Gateway QUIC stream bounds queued data and stops with pending sends",
         CHECK(output.Counter(NST_STATISTICS_CONNECTIONS_CLOSED) == 1);
 #endif
     }
+}
+
+TEST_CASE("Gateway QUIC stream sends the payloads of a batch together or not at all", "[gateway][integration][quic][stream]")
+{
+    const auto certificates = GenerateCertificates();
+    QuicReceiver receiver(certificates, false, 0, false, {}, true, true);
+    StreamOutput output(certificates, receiver.Port());
+    output.WaitFor(" is ready with stream mode");
+
+    // One container with three payloads that differ in size and content
+    const auto first = OpaqueContainer(30000, 0xa1);
+    const auto second = OpaqueContainer(1, 0xb2);
+    const auto third = OpaqueContainer(29000, 0xc3);
+    auto batch = first;
+    batch.insert(batch.end(), second.begin() + sizeof(nst::ContainerHeader), second.end());
+    batch.insert(batch.end(), third.begin() + sizeof(nst::ContainerHeader), third.end());
+
+    // The receiver does not read, so the send queue fills until it refuses a batch
+    size_t accepted = 0;
+    size_t sent = 3;
+    constexpr size_t MAXIMUM_ATTEMPTS = 256;
+    while(accepted < MAXIMUM_ATTEMPTS && (sent = output.SendBatch(batch)) == 3)
+        ++accepted;
+    REQUIRE(accepted > 0);
+    REQUIRE(accepted < MAXIMUM_ATTEMPTS);
+    // The refused batch is dropped whole: none of its payloads is reported as sent, each is reported as dropped
+    CHECK(sent == 0);
+    output.WaitFor("QUIC send queue reached 4 MiB");
+    output.WaitFor("because the QUIC send failed", 3);
+#ifdef NST_ENABLE_STATISTICS
+    // Every payload counts as the container it is when it is sent by itself
+    CHECK(output.Counter(NST_STATISTICS_PACKETS_SENT) == 3 * accepted);
+    CHECK(output.Counter(NST_STATISTICS_BYTES_SENT) == accepted * (first.size() + second.size() + third.size()));
+    CHECK(output.Counter(NST_STATISTICS_SEND_FAILURES) == 3);
+#endif
+
+    // The accepted batches arrive complete and in order, and nothing of the refused one among them
+    receiver.ResumeStreamReads();
+    auto packets = receiver.WaitForPackets(3 * accepted, 5s);
+    REQUIRE(packets.size() == 3 * accepted);
+    for(size_t index = 0; index < packets.size(); ++index)
+    {
+        CAPTURE(index);
+        REQUIRE(packets[index] == (index % 3 == 0 ? first : index % 3 == 1 ? second : third));
+    }
+    const auto later = OpaqueContainer(5, 0xd4);
+    REQUIRE(output.Send(later));
+    packets = receiver.WaitForPackets(3 * accepted + 1, 5s);
+    REQUIRE(packets.size() == 3 * accepted + 1);
+    CHECK(packets.back() == later);
+    CHECK(receiver.StreamCount() == 1);
+#ifdef NST_ENABLE_STATISTICS
+    CHECK(output.Counter(NST_STATISTICS_PACKETS_SENT) == 3 * accepted + 1);
+    CHECK(output.Counter(NST_STATISTICS_SEND_FAILURES) == 3);
+#endif
 }
 
 TEST_CASE("Gateway QUIC stream handles unavailable peers and missing stream support", "[gateway][integration][quic][stream]")

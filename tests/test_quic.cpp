@@ -284,10 +284,22 @@ public:
             [this, payload_type_id] { return std::any_of(_payloads.begin(), _payloads.end(), [payload_type_id](const ReceivedPayload &p) { return p.payload_type_id == payload_type_id; }); });
     }
 
-    bool WaitCount(size_t count)
+    bool WaitCount(size_t count, std::chrono::milliseconds timeout = EVENT_TIMEOUT)
     {
         std::unique_lock lock(_mutex);
-        return _condition.wait_for(lock, EVENT_TIMEOUT, [this, count] { return _payloads.size() >= count; });
+        return _condition.wait_for(lock, timeout, [this, count] { return _payloads.size() >= count; });
+    }
+
+    size_t Count()
+    {
+        std::scoped_lock lock(_mutex);
+        return _payloads.size();
+    }
+
+    bool Disconnected()
+    {
+        std::scoped_lock lock(_mutex);
+        return _disconnected > 0;
     }
 
     std::vector<ReceivedPayload> All()
@@ -523,6 +535,521 @@ TEST_CASE("QUIC stream mode carries containers both ways on one stream", "[quic]
     CHECK(listener->DispatchPayloads(&peer));
     REQUIRE(client_side.WaitPayloadType(4));
     CHECK(client_side.OfType(4).data == small);
+
+    client->Stop();
+    client->Join();
+    client.reset();
+    listener->Stop();
+    listener->Join();
+}
+
+
+TEST_CASE("QUIC stream sends leave the connect thread asleep", "[quic][network][stream]")
+{
+    const TestCertificates certificates = GenerateCertificates();
+    DatagramRecorder server;
+    DatagramRecorder client_side;
+
+    nst::QuicEndpoint listen = LoopbackListener();
+    listen.stream = true;
+    auto listener = std::make_unique<NetworkTransportQUIC>(listen, server.Handlers());
+    listener->SetTls(ServerTls(certificates));
+    listener->Start();
+
+    nst::QuicEndpoint connect = LoopbackClient(BoundPort(*listener));
+    connect.stream = true;
+    auto client = std::make_unique<NetworkTransportQUIC>(connect, client_side.Handlers());
+    client->SetTls(ClientTls(certificates));
+    client->Start();
+    REQUIRE(client_side.WaitConnected());
+
+    // The first send lets the events that follow the handshake pass
+    const std::vector<uint8_t> body(600, 0x5a);
+    REQUIRE(client->AddPayload(32473, 1, body.data(), static_cast<uint16_t>(body.size())));
+    REQUIRE(client->DispatchPayloads());
+    REQUIRE(server.WaitCount(1));
+    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+
+    // Every send completes in a stream callback once the peer acknowledged it. None of them changes
+    // what the connect thread waits for, so none may wake it.
+    constexpr size_t SENDS = 50;
+    const uint64_t before = QuicTestProbe::WaiterWakeups(*client);
+    for(size_t i = 0; i < SENDS; ++i)
+    {
+        REQUIRE(client->AddPayload(32473, 2, body.data(), static_cast<uint16_t>(body.size())));
+        REQUIRE(client->DispatchPayloads());
+    }
+    REQUIRE(server.WaitCount(1 + SENDS));
+    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    CHECK(QuicTestProbe::WaiterWakeups(*client) - before < SENDS / 5);
+
+    // Stopping still wakes the waiters: Join() returns once the connection and its callbacks are gone
+    client->Stop();
+    client->Join();
+    CHECK(QuicTestProbe::WaiterWakeups(*client) > before);
+    client.reset();
+    listener->Stop();
+    listener->Join();
+}
+
+
+TEST_CASE("QUIC datagrams leave the waiters asleep and a closed connection wakes the connect thread", "[quic][network]")
+{
+    const TestCertificates certificates = GenerateCertificates();
+    DatagramRecorder server;
+    DatagramRecorder client_side;
+
+    auto listener = std::make_unique<NetworkTransportQUIC>(LoopbackListener(), server.Handlers());
+    listener->SetTls(ServerTls(certificates));
+    listener->Start();
+
+    auto client = std::make_unique<NetworkTransportQUIC>(LoopbackClient(BoundPort(*listener)), client_side.Handlers());
+    client->SetTls(ClientTls(certificates));
+    client->Start();
+
+    // A dispatch throws while no connection is ready, and a datagram sent into a closing one is lost
+    const std::vector<uint8_t> body(600, 0x5a);
+    const auto deliver = [&](uint32_t payload_type_id)
+    {
+        const auto deadline = std::chrono::steady_clock::now() + EVENT_TIMEOUT;
+        while(std::chrono::steady_clock::now() < deadline)
+        {
+            REQUIRE(client->AddPayload(32473, payload_type_id, body.data(), static_cast<uint16_t>(body.size())));
+            try
+            {
+                client->DispatchPayloads();
+            }
+            catch(const std::system_error &)
+            {
+                // Not connected yet
+            }
+            if(server.WaitPayloadType(payload_type_id, std::chrono::milliseconds(50)))
+                return true;
+        }
+        return false;
+    };
+    REQUIRE(deliver(1));
+    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+
+    // A datagram reports its send states in connection callbacks, and its arrival in one on the peer.
+    // None of them changes what a waiter is after, so none may wake one, on either side.
+    constexpr size_t SENDS = 50;
+    const size_t received = server.All().size();
+    const uint64_t client_before = QuicTestProbe::WaiterWakeups(*client);
+    const uint64_t listener_before = QuicTestProbe::WaiterWakeups(*listener);
+    for(size_t i = 0; i < SENDS; ++i)
+    {
+        REQUIRE(client->AddPayload(32473, 2, body.data(), static_cast<uint16_t>(body.size())));
+        REQUIRE(client->DispatchPayloads());
+        REQUIRE(server.WaitCount(received + i + 1));
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    CHECK(QuicTestProbe::WaiterWakeups(*client) - client_before < SENDS / 5);
+    CHECK(QuicTestProbe::WaiterWakeups(*listener) - listener_before < SENDS / 5);
+
+    // The peer closes the connection. The connect thread waits for exactly that: it has to be woken
+    // to connect again. Only once the client has seen the close, so that nothing travels on the old
+    // connection, a datagram that arrives shows the new one.
+    const uint64_t before_close = QuicTestProbe::WaiterWakeups(*client);
+    QuicTestProbe::CloseConnections(*listener);
+    REQUIRE(client_side.WaitDisconnected());
+    CHECK(QuicTestProbe::WaiterWakeups(*client) > before_close);
+    REQUIRE(deliver(3));
+
+    client->Stop();
+    client->Join();
+    client.reset();
+    listener->Stop();
+    listener->Join();
+}
+
+
+// Bytes that change along a payload and from one payload to the next, so that a send which took
+// them from the wrong place, or let go of them too early, does not go unnoticed
+static std::vector<uint8_t> PatternedBytes(size_t size, uint8_t seed)
+{
+    std::vector<uint8_t> bytes(size);
+    for(size_t index = 0; index < size; ++index)
+        bytes[index] = static_cast<uint8_t>(seed + index * 7 + index / 251);
+    return bytes;
+}
+
+
+TEST_CASE("QUIC stream sends carry their bytes unchanged at every size, singly and batched", "[quic][network][stream]")
+{
+    const TestCertificates certificates = GenerateCertificates();
+    DatagramRecorder server;
+    DatagramRecorder client_side;
+
+    nst::QuicEndpoint listen = LoopbackListener();
+    listen.stream = true;
+    auto listener = std::make_unique<NetworkTransportQUIC>(listen, server.Handlers());
+    listener->SetTls(ServerTls(certificates));
+    listener->SetPacketSize(400000);
+    listener->Start();
+
+    nst::QuicEndpoint connect = LoopbackClient(BoundPort(*listener));
+    connect.stream = true;
+    auto client = std::make_unique<NetworkTransportQUIC>(connect, client_side.Handlers());
+    client->SetTls(ClientTls(certificates));
+    client->SetPacketSize(400000);
+    client->Start();
+    REQUIRE(client_side.WaitConnected());
+
+    // From one byte to the largest payload, around the sizes where a copy or an alignment could slip
+    const std::vector<size_t> sizes{ 1, 2, 3, 7, 8, 9, 15, 16, 17, 255, 256, 1179, 4096, 60000, 65535 };
+    std::vector<std::vector<uint8_t>> payloads;
+    for(size_t index = 0; index < sizes.size(); ++index)
+        payloads.push_back(PatternedBytes(sizes[index], static_cast<uint8_t>(17 * index + 1)));
+    const auto add = [&payloads](NetworkTransport &transport, size_t index, uint32_t first_type)
+    { REQUIRE(transport.AddPayload(32473, first_type + static_cast<uint32_t>(index), payloads[index].data(), static_cast<uint16_t>(payloads[index].size()))); };
+    const auto check = [&payloads](const std::vector<ReceivedPayload> &received, size_t offset, uint32_t first_type)
+    {
+        REQUIRE(received.size() >= offset + payloads.size());
+        for(size_t index = 0; index < payloads.size(); ++index)
+        {
+            CAPTURE(first_type, index);
+            CHECK(received[offset + index].iana_id == 32473);
+            CHECK(received[offset + index].payload_type_id == first_type + index);
+            CHECK(received[offset + index].data == payloads[index]);
+        }
+    };
+
+    // Each payload in a send of its own, then all of them in one send
+    for(size_t index = 0; index < payloads.size(); ++index)
+    {
+        add(*client, index, 100);
+        REQUIRE(client->DispatchPayloads());
+    }
+    for(size_t index = 0; index < payloads.size(); ++index)
+        add(*client, index, 200);
+    REQUIRE(client->DispatchPayloads());
+    REQUIRE(server.WaitCount(2 * payloads.size()));
+    std::vector<ReceivedPayload> received = server.All();
+    check(received, 0, 100);
+    check(received, payloads.size(), 200);
+
+    // The accepting side sends the same way, to the peer it names
+    NetworkPeer peer;
+    peer.connection = received[0].connection;
+    for(size_t index = 0; index < payloads.size(); ++index)
+        add(*listener, index, 300);
+    REQUIRE(listener->DispatchPayloads(&peer));
+    REQUIRE(client_side.WaitCount(payloads.size()));
+    check(client_side.All(), 0, 300);
+
+    // A send is freed when MsQuic completes it, on one of its threads, and only then gives back its
+    // part of the connection's 4 MiB send queue. More than the queue holds goes through in sends
+    // that follow one another only if every completed one was released.
+    const std::vector<uint8_t> block = PatternedBytes(60000, 0x3c);
+    constexpr size_t BLOCKS = 100;
+    for(size_t index = 0; index < BLOCKS; ++index)
+    {
+        REQUIRE(client->AddPayload(32473, 400, block.data(), static_cast<uint16_t>(block.size())));
+        REQUIRE(client->DispatchPayloads());
+        if(index % 10 == 9)
+            REQUIRE(server.WaitCount(2 * payloads.size() + index + 1));
+    }
+    received = server.All();
+    REQUIRE(received.size() == 2 * payloads.size() + BLOCKS);
+    for(size_t index = 2 * payloads.size(); index < received.size(); ++index)
+    {
+        CAPTURE(index);
+        REQUIRE(received[index].payload_type_id == 400);
+        REQUIRE(received[index].data == block);
+    }
+
+    client->Stop();
+    client->Join();
+    client.reset();
+    listener->Stop();
+    listener->Join();
+}
+
+
+TEST_CASE("QUIC datagram sends carry their bytes unchanged", "[quic][network]")
+{
+    const TestCertificates certificates = GenerateCertificates();
+    DatagramRecorder server;
+    DatagramRecorder client_side;
+
+    auto listener = std::make_unique<NetworkTransportQUIC>(LoopbackListener(), server.Handlers());
+    listener->SetTls(ServerTls(certificates));
+    listener->Start();
+
+    auto client = std::make_unique<NetworkTransportQUIC>(LoopbackClient(BoundPort(*listener)), client_side.Handlers());
+    client->SetTls(ClientTls(certificates));
+    client->Start();
+    REQUIRE(client_side.WaitConnected());
+
+    // One payload per datagram, then three in one datagram
+    const std::vector<size_t> sizes{ 1, 2, 17, 600, 1000 };
+    std::vector<std::vector<uint8_t>> payloads;
+    for(size_t index = 0; index < sizes.size(); ++index)
+        payloads.push_back(PatternedBytes(sizes[index], static_cast<uint8_t>(29 * index + 3)));
+    for(size_t index = 0; index < payloads.size(); ++index)
+    {
+        REQUIRE(client->AddPayload(32473, 100 + static_cast<uint32_t>(index), payloads[index].data(), static_cast<uint16_t>(payloads[index].size())));
+        REQUIRE(client->DispatchPayloads());
+        REQUIRE(server.WaitCount(index + 1));
+    }
+    for(size_t index = 0; index < 3; ++index)
+        REQUIRE(client->AddPayload(32473, 200 + static_cast<uint32_t>(index), payloads[index].data(), static_cast<uint16_t>(payloads[index].size())));
+    REQUIRE(client->DispatchPayloads());
+    REQUIRE(server.WaitCount(payloads.size() + 3));
+
+    const std::vector<ReceivedPayload> received = server.All();
+    REQUIRE(received.size() == payloads.size() + 3);
+    for(size_t index = 0; index < received.size(); ++index)
+    {
+        CAPTURE(index);
+        const size_t payload = index < payloads.size() ? index : index - payloads.size();
+        CHECK(received[index].payload_type_id == (index < payloads.size() ? 100 : 200) + payload);
+        CHECK(received[index].data == payloads[payload]);
+    }
+
+    client->Stop();
+    client->Join();
+    client.reset();
+    listener->Stop();
+    listener->Join();
+}
+
+
+// Forwards datagrams between one client and a fixed server on loopback. Frozen, it holds them back in
+// both directions: what the client sends is neither received nor acknowledged, and no MsQuic thread
+// waits on anything. Unfrozen, it first forwards what it held, in order, so that nothing needs to be
+// retransmitted. Without acknowledgements the client keeps no more than its congestion window in
+// flight, so little is held. The socket buffers are large and each wakeup drains every waiting
+// datagram, so that a burst is not lost when the relay thread runs late, as it does under valgrind.
+class UdpRelay
+{
+public:
+    explicit UdpRelay(uint16_t server_port)
+    {
+        _server.sin_family = AF_INET;
+        _server.sin_port = htons(server_port);
+        _server.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        sockaddr_in address{};
+        address.sin_family = AF_INET;
+        address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        socklen_t length = sizeof(address);
+        if(_socket < 0 || bind(_socket, AsSockaddr(&address), sizeof(address)) != 0 || getsockname(_socket, AsSockaddr(&address), &length) != 0)
+        {
+            if(_socket >= 0)
+                close(_socket);
+            throw std::runtime_error("UDP relay socket");
+        }
+        _port = ntohs(address.sin_port);
+        // The kernel caps these at its maximum; a smaller buffer only costs retransmissions
+        constexpr int BUFFER_SIZE = 16 * 1024 * 1024;
+        static_cast<void>(setsockopt(_socket, SOL_SOCKET, SO_RCVBUF, &BUFFER_SIZE, sizeof(BUFFER_SIZE)));
+        static_cast<void>(setsockopt(_socket, SOL_SOCKET, SO_SNDBUF, &BUFFER_SIZE, sizeof(BUFFER_SIZE)));
+        _thread = std::thread([this] { Run(); });
+    }
+
+    UdpRelay(const UdpRelay &) = delete;
+    UdpRelay &operator=(const UdpRelay &) = delete;
+    UdpRelay(UdpRelay &&) = delete;
+    UdpRelay &operator=(UdpRelay &&) = delete;
+
+    ~UdpRelay()
+    {
+        _stop = true;
+        _thread.join();
+        close(_socket);
+    }
+
+    uint16_t Port() const
+    {
+        return _port;
+    }
+
+    void Freeze(bool frozen)
+    {
+        _frozen = frozen;
+    }
+
+private:
+    static sockaddr *AsSockaddr(sockaddr_in *address)
+    {
+        return static_cast<sockaddr *>(static_cast<void *>(address));
+    }
+
+    struct Held
+    {
+        std::vector<uint8_t> bytes;
+        bool to_server = false;
+    };
+
+    void Forward(const uint8_t *data, size_t size, bool to_server)
+    {
+        sockaddr_in &to = to_server ? _server : _client;
+        static_cast<void>(sendto(_socket, data, size, 0, AsSockaddr(&to), sizeof(to)));
+    }
+
+    void Run()
+    {
+        // Bounded, so that a steady stream does not keep an unfreeze or a stop waiting
+        constexpr size_t MAXIMUM_DRAINED = 1024;
+        std::array<uint8_t, 65536> buffer{};
+        while(!_stop)
+        {
+            // Read once, so that a datagram received after an unfreeze is not forwarded before the held ones
+            const bool frozen = _frozen;
+            if(!frozen)
+            {
+                for(const Held &datagram : _held)
+                    Forward(datagram.bytes.data(), datagram.bytes.size(), datagram.to_server);
+                _held.clear();
+            }
+            if(pollfd descriptor{ _socket, POLLIN, 0 }; poll(&descriptor, 1, 10) <= 0)
+                continue;
+            for(size_t drained = 0; drained < MAXIMUM_DRAINED; ++drained)
+            {
+                sockaddr_in from{};
+                socklen_t length = sizeof(from);
+                const ssize_t received = recvfrom(_socket, buffer.data(), buffer.size(), MSG_DONTWAIT, AsSockaddr(&from), &length);
+                if(received < 0)
+                    break;
+                Relay(buffer.data(), static_cast<size_t>(received), from, frozen);
+            }
+        }
+    }
+
+    void Relay(const uint8_t *data, size_t size, const sockaddr_in &from, bool frozen)
+    {
+        constexpr size_t MAXIMUM_HELD = 4096;
+        const bool to_server = from.sin_port != _server.sin_port;
+        if(to_server)
+        {
+            _client = from;
+            _clientKnown = true;
+        }
+        else if(!_clientKnown)
+            return;
+        if(!frozen)
+            Forward(data, size, to_server);
+        else if(_held.size() < MAXIMUM_HELD)
+            _held.push_back(Held{ std::vector<uint8_t>(data, data + size), to_server });
+    }
+
+    int _socket = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+    sockaddr_in _server{};
+    uint16_t _port = 0;
+    std::atomic<bool> _stop = false;
+    std::atomic<bool> _frozen = false;
+    // Only the relay thread touches these
+    std::vector<Held> _held;
+    sockaddr_in _client{};
+    bool _clientKnown = false;
+    std::thread _thread;
+};
+
+
+TEST_CASE("QUIC stream refuses a send its queue cannot hold and stops with sends pending", "[quic][network][stream]")
+{
+    // The client reaches the listener through a relay that is frozen once the connection is up, so
+    // that nothing the client sends is acknowledged and its sends stay queued. Holding the data back
+    // in a callback of the listener instead would block an MsQuic thread, which the client's
+    // connection may share.
+    const TestCertificates certificates = GenerateCertificates();
+    DatagramRecorder server;
+    DatagramRecorder client_side;
+
+    nst::QuicEndpoint listen = LoopbackListener();
+    listen.stream = true;
+    auto listener = std::make_unique<NetworkTransportQUIC>(listen, server.Handlers());
+    listener->SetTls(ServerTls(certificates));
+    listener->Start();
+    UdpRelay relay(BoundPort(*listener));
+
+    nst::QuicEndpoint connect = LoopbackClient(relay.Port());
+    connect.stream = true;
+    auto client = std::make_unique<NetworkTransportQUIC>(connect, client_side.Handlers());
+    client->SetTls(ClientTls(certificates));
+    // No datagram limit applies to a stream
+    client->SetPacketSize(200000);
+    client->Start();
+    REQUIRE(client_side.WaitConnected());
+    relay.Freeze(true);
+
+    // Sends are accepted until the 4 MiB queue is full. The one that does not fit is freed without
+    // ever reaching MsQuic, and the dispatch reports it.
+    const std::vector<uint8_t> block = PatternedBytes(60000, 0x71);
+    constexpr size_t MAXIMUM_ATTEMPTS = 256;
+    size_t accepted = 0;
+    bool refused = false;
+    while(accepted < MAXIMUM_ATTEMPTS && !refused)
+    {
+        REQUIRE(client->AddPayload(32473, 1, block.data(), static_cast<uint16_t>(block.size())));
+        try
+        {
+            // Outside an assertion, which would report the exception itself
+            const bool sent = client->DispatchPayloads();
+            REQUIRE(sent);
+            ++accepted;
+        }
+        catch(const std::system_error &)
+        {
+            refused = true;
+        }
+    }
+    REQUIRE(refused);
+    CHECK(accepted * block.size() >= 4U * 1024U * 1024U - block.size());
+    // Next to the queue, at most what was in flight when the relay froze
+    CHECK(accepted * block.size() <= 5U * 1024U * 1024U);
+    REQUIRE(client_side.WaitLog("QUIC send queue reached 4 MiB"));
+
+    SECTION("the queued sends arrive unchanged and later ones go through")
+    {
+        // The relay forwards what it held, and the listener acknowledges it
+        relay.Freeze(false);
+        // 4 MiB through TLS and the relay, which under valgrind takes far longer than one event
+        constexpr auto DELIVERY_TIMEOUT = std::chrono::seconds(60);
+        const bool delivered = server.WaitCount(accepted, DELIVERY_TIMEOUT);
+        INFO("delivered " << server.Count() << " of " << accepted << ", client disconnected: " << client_side.Disconnected());
+        REQUIRE(delivered);
+        // Queue space is back once the peer acknowledged
+        const std::vector<uint8_t> later = PatternedBytes(33, 0x05);
+        const auto deadline = std::chrono::steady_clock::now() + EVENT_TIMEOUT;
+        bool sent = false;
+        while(!sent && std::chrono::steady_clock::now() < deadline)
+        {
+            REQUIRE(client->AddPayload(32473, 2, later.data(), static_cast<uint16_t>(later.size())));
+            try
+            {
+                sent = client->DispatchPayloads();
+            }
+            catch(const std::system_error &)
+            {
+                std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            }
+        }
+        REQUIRE(sent);
+        REQUIRE(server.WaitCount(accepted + 1));
+        const std::vector<ReceivedPayload> received = server.All();
+        // Nothing of the refused send, nor anything else, came in between
+        REQUIRE(received.size() == accepted + 1);
+        for(size_t index = 0; index < accepted; ++index)
+        {
+            CAPTURE(index);
+            REQUIRE(received[index].payload_type_id == 1);
+            REQUIRE(received[index].data == block);
+        }
+        CHECK(received[accepted].payload_type_id == 2);
+        CHECK(received[accepted].data == later);
+    }
+
+    SECTION("a stop cancels the queued sends without the peer")
+    {
+        // MsQuic completes every queued send as canceled, which frees it; Join() waits for that. The
+        // relay stays frozen, so the peer acknowledges nothing, not even the close.
+        const auto started = std::chrono::steady_clock::now();
+        client->Stop();
+        client->Join();
+        CHECK(std::chrono::steady_clock::now() - started < EVENT_TIMEOUT);
+    }
 
     client->Stop();
     client->Join();
@@ -1320,6 +1847,179 @@ TEST_CASE("Gateway QUIC output rejects a reply from a retired upstream session",
     REQUIRE(second_side.WaitPayloadType(nst::PAYLOAD_TYPE_ACTUATION_RESPONSE_V1));
     output->Stop();
     output->Wait();
+}
+
+
+TEST_CASE("Gateway QUIC stream output sends the payloads of a batch in order", "[quic][gateway][stream]")
+{
+    using nst::gateway::Output;
+    const TestCertificates certificates = GenerateCertificates();
+    const uint16_t port = EphemeralUdpPort();
+    nst::gateway::OutputConfig config;
+    const auto uri = nst::network::parse_uri(QuicUrl("127.0.0.1", port, nst::network::Role::LISTEN, ServerTls(certificates)));
+    REQUIRE(uri);
+    nst::gateway::apply_quic_output_uri(config, uri.uri);
+    REQUIRE(config.quic_mode == nst::gateway::QuicMode::STREAM);
+
+    std::promise<void> ready;
+    auto output = nst::gateway::create_quic_output(config, {}, {}, {},
+        [&](uint64_t generation, bool is_ready)
+        {
+            if(is_ready && generation == 1)
+                ready.set_value();
+        });
+    output->Start();
+
+    const std::vector<uint8_t> first{ 0xa1 };
+    const std::vector<uint8_t> second(700, 0xb2);
+    const std::vector<uint8_t> third{ 0xc1, 0xc2, 0xc3 };
+    const std::array<Output::Payload, 3> batch{
+        Output::Payload{ 32473,            7, first.data(),  static_cast<uint16_t>(first.size())  },
+        Output::Payload{ nst::IANA_OCP_ID, 1, second.data(), static_cast<uint16_t>(second.size()) },
+        Output::Payload{ 32473,            9, third.data(),  static_cast<uint16_t>(third.size())  },
+    };
+    // Without a peer every payload of the batch is dropped, as single sends are
+    CHECK(output->SendBatch(batch.data(), batch.size(), "test") == 0);
+
+    DatagramRecorder controller_side;
+    auto controller = StartController(certificates, port, controller_side);
+    REQUIRE(ready.get_future().wait_for(EVENT_TIMEOUT) == std::future_status::ready);
+
+    REQUIRE(output->SendBatch(batch.data(), batch.size(), "test") == batch.size());
+    // A batch of one is a single send
+    REQUIRE(output->SendBatch(batch.data(), 1, "test") == 1);
+    REQUIRE(output->Send(32473, 10, third.data(), static_cast<uint16_t>(third.size()), "test") == Output::SendResult::SENT);
+    REQUIRE(controller_side.WaitCount(5));
+    const std::vector<ReceivedPayload> received = controller_side.All();
+    REQUIRE(received.size() == 5);
+    for(size_t index = 0; index < batch.size(); ++index)
+    {
+        CHECK(received[index].iana_id == batch[index].iana_id);
+        CHECK(received[index].payload_type_id == batch[index].payload_type_id);
+        CHECK(received[index].data == std::vector<uint8_t>(batch[index].data, batch[index].data + batch[index].size));
+    }
+    CHECK(received[3].payload_type_id == 7);
+    CHECK(received[3].data == first);
+    CHECK(received[4].payload_type_id == 10);
+    CHECK(received[4].data == third);
+
+    controller->Stop();
+    controller->Join();
+    output->Stop();
+    output->Wait();
+}
+
+
+TEST_CASE("Gateway forwards every payload of a datagram to a QUIC stream in order", "[quic][gateway][stream]")
+{
+    const TestCertificates certificates = GenerateCertificates();
+    const uint16_t output_port = EphemeralUdpPort();
+    const uint16_t input_port = EphemeralUdpPort();
+    GatewayPtr gateway = CreateGateway();
+    const std::string output_uri = QuicUrl("127.0.0.1", output_port, nst::network::Role::LISTEN, ServerTls(certificates));
+    REQUIRE(nst_gateway_set_output_uri(gateway.get(), output_uri.c_str()) == NST_GATEWAY_STATUS_OK);
+    REQUIRE(nst_gateway_add_input(gateway.get(), "127.0.0.1", input_port) == NST_GATEWAY_STATUS_OK);
+    REQUIRE(nst_gateway_start(gateway.get()) == NST_GATEWAY_STATUS_OK);
+
+    DatagramRecorder controller_side;
+    auto controller = StartController(certificates, output_port, controller_side);
+
+    // Payloads that are only forwarded on both sides of a manifest, which the gateway also caches
+    // (this one is not a valid manifest, so it is forwarded and nothing is cached)
+    struct Record
+    {
+        uint32_t iana_id;
+        uint32_t payload_type_id;
+        std::vector<uint8_t> data;
+    };
+    const std::vector<Record> records{
+        { nst::IANA_OCP_ID, nst::PAYLOAD_TYPE_TIMESERIES_V1, std::vector<uint8_t>(33, 0x11) },
+        { 32473, 5, std::vector<uint8_t>{ 0x22 } },
+        { nst::IANA_OCP_ID, nst::PAYLOAD_TYPE_SENSOR_MANIFEST_V1, std::vector<uint8_t>(17, 0x33) },
+        { nst::IANA_OCP_ID, nst::PAYLOAD_TYPE_TIMESERIES_V1, std::vector<uint8_t>(400, 0x44) },
+        { 32473, 6, std::vector<uint8_t>(2, 0x55) },
+    };
+    std::vector<uint8_t> datagram{ 'T', 'E', 'L', nst::CONTAINER_VERSION };
+    for(const Record &record : records)
+    {
+        const nst::PayloadHeader header{ record.iana_id, record.payload_type_id, static_cast<uint16_t>(record.data.size()) };
+        const auto *bytes = reinterpret_cast<const uint8_t *>(&header);
+        datagram.insert(datagram.end(), bytes, bytes + sizeof(header));
+        datagram.insert(datagram.end(), record.data.begin(), record.data.end());
+    }
+    nst::network::FileDescriptor sender(socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0));
+    REQUIRE(sender);
+    sockaddr_in address{};
+    address.sin_family = AF_INET;
+    address.sin_port = htons(input_port);
+    address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    const auto send_datagram = [&](const std::vector<uint8_t> &bytes)
+    { REQUIRE(sendto(sender.Get(), bytes.data(), bytes.size(), 0, reinterpret_cast<const sockaddr *>(&address), sizeof(address)) == static_cast<ssize_t>(bytes.size())); };
+
+    // The gateway drops what arrives before its output saw the controller: probe until one payload is through
+    constexpr uint32_t PROBE_TYPE = 99;
+    const nst::PayloadHeader probe_header{ 32473, PROBE_TYPE, 1 };
+    std::vector<uint8_t> probe{ 'T', 'E', 'L', nst::CONTAINER_VERSION };
+    probe.insert(probe.end(), reinterpret_cast<const uint8_t *>(&probe_header), reinterpret_cast<const uint8_t *>(&probe_header) + sizeof(probe_header));
+    probe.push_back(0x99);
+    bool through = false;
+    for(int attempt = 0; attempt < 100 && !through; ++attempt)
+    {
+        send_datagram(probe);
+        through = controller_side.WaitPayloadType(PROBE_TYPE, std::chrono::milliseconds(50));
+    }
+    REQUIRE(through);
+    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    const size_t probes = controller_side.All().size();
+#ifdef NST_ENABLE_STATISTICS
+    // Count the two datagrams below only
+    const std::array<StatisticsCounter, 6> counters{ NST_STATISTICS_PACKETS_RECEIVED, NST_STATISTICS_BYTES_RECEIVED, NST_STATISTICS_PACKETS_FORWARDED, NST_STATISTICS_PACKETS_SENT,
+        NST_STATISTICS_BYTES_SENT, NST_STATISTICS_SEND_FAILURES };
+    for(const StatisticsCounter counter : counters)
+        REQUIRE(nst_gateway_reset_statistics_counter(gateway.get(), counter) == NST_GATEWAY_STATUS_OK);
+#endif
+
+    // Twice: the second datagram must follow the whole first one
+    send_datagram(datagram);
+    send_datagram(datagram);
+    REQUIRE(controller_side.WaitCount(probes + 2 * records.size()));
+    const std::vector<ReceivedPayload> received = controller_side.All();
+    REQUIRE(received.size() == probes + 2 * records.size());
+    for(size_t index = 0; index < 2 * records.size(); ++index)
+    {
+        const Record &record = records[index % records.size()];
+        CHECK(received[probes + index].iana_id == record.iana_id);
+        CHECK(received[probes + index].payload_type_id == record.payload_type_id);
+        CHECK(received[probes + index].data == record.data);
+    }
+#ifdef NST_ENABLE_STATISTICS
+    // The payloads of a datagram are counted as when each was forwarded by itself: every one a
+    // received, a forwarded and a sent container of its own
+    const auto counted = [&gateway](StatisticsCounter counter)
+    {
+        uint64_t value = 0;
+        REQUIRE(nst_gateway_get_statistics_counter(gateway.get(), counter, &value) == NST_GATEWAY_STATUS_OK);
+        return value;
+    };
+    uint64_t container_bytes = 0;
+    for(const Record &record : records)
+        container_bytes += sizeof(nst::ContainerHeader) + sizeof(nst::PayloadHeader) + record.data.size();
+    // The input thread counts a batch as forwarded once the output took it, which the controller may see first
+    const auto counted_by = std::chrono::steady_clock::now() + EVENT_TIMEOUT;
+    while(counted(NST_STATISTICS_PACKETS_FORWARDED) < 2 * records.size() && std::chrono::steady_clock::now() < counted_by)
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    CHECK(counted(NST_STATISTICS_PACKETS_RECEIVED) == 2 * records.size());
+    CHECK(counted(NST_STATISTICS_BYTES_RECEIVED) == 2 * container_bytes);
+    CHECK(counted(NST_STATISTICS_PACKETS_FORWARDED) == 2 * records.size());
+    CHECK(counted(NST_STATISTICS_PACKETS_SENT) == 2 * records.size());
+    CHECK(counted(NST_STATISTICS_BYTES_SENT) == 2 * container_bytes);
+    CHECK(counted(NST_STATISTICS_SEND_FAILURES) == 0);
+#endif
+
+    controller->Stop();
+    controller->Join();
+    REQUIRE(nst_gateway_stop(gateway.get()) == NST_GATEWAY_STATUS_OK);
+    REQUIRE(nst_gateway_wait(gateway.get()) == NST_GATEWAY_STATUS_OK);
 }
 
 

@@ -30,6 +30,9 @@ endif()
 if(NST_BUILD_NSTOSCOPE)
     add_subdirectory(nstoscope "${CMAKE_CURRENT_BINARY_DIR}/_build/nstoscope")
 endif()
+if(NST_BUILD_GATEWAY_PATH_BENCHMARK)
+    add_subdirectory(gateway_path_bench "${CMAKE_CURRENT_BINARY_DIR}/_build/gateway_path_bench")
+endif()
 
 # `cmake --build . --target tools` builds every tool in one step.
 add_custom_target(tools)

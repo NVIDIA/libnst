@@ -85,6 +85,7 @@ option(NST_ENABLE_STATISTICS "Enable libnst and gateway statistics" OFF)
 option(NST_BUILD_GATEWAY_BENCHMARKS "Build manual gateway performance benchmarks" OFF)
 option(NST_BUILD_PRODUCER_BENCHMARKS "Build the manual producer path benchmark" OFF)
 option(NST_ENABLE_FUZZING "Enable fuzz testing with libFuzzer (requires Clang)" OFF)
+option(NST_BUILD_GATEWAY_PATH_BENCHMARK "Build the manual gateway path benchmark" OFF)
 option(NST_GENERATE_DOCS "Generate documentation (Doxygen)" ON)
 option(NST_ENABLE_QUIC "Build the QUIC transport (MsQuic and the OpenSSL it links)" ON)
 option(NST_BUILD_OPENBMC_EXTENSION

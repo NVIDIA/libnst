@@ -126,16 +126,25 @@ bool NetworkTransport::DispatchPayloads(const NetworkPeer *peer)
     if(_container.empty())
         return true;
 
-    // Moved out so a failed send still leaves the buffer empty
-    const std::vector<uint8_t> container = std::move(_container);
-    _container.clear();
+    // Emptied on every way out, so a failed send leaves nothing behind; the storage stays for the next container
+    struct Empty
+    {
+        std::vector<uint8_t> &container;
+        Empty(const Empty &) = delete;
+        Empty &operator=(const Empty &) = delete;
+        ~Empty()
+        {
+            container.clear();
+        }
+    };
+    const Empty empty{ _container };
 #ifdef NST_ENABLE_STATISTICS
-    Statistics::SendAttempt attempt(_statistics, container.size());
-    const bool sent = SendContainer(peer, container.data(), container.size());
+    Statistics::SendAttempt attempt(_statistics, _container.size());
+    const bool sent = SendContainer(peer, _container.data(), _container.size());
     attempt.SetAccepted(sent);
     return sent;
 #else
-    return SendContainer(peer, container.data(), container.size());
+    return SendContainer(peer, _container.data(), _container.size());
 #endif
 }
 
